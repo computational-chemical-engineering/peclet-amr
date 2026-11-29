@@ -1,31 +1,39 @@
 {
  "meta": {
   "tool": "cce-code-health",
-  "version": "0.3.0",
+  "version": "0.4.1.dev51+g5c15fd946",
   "backends": {
    "complexipy": "8.3.0",
    "lizard": "1.26.0"
   },
   "profile": "python@0",
   "profiles": {
-   "cpp": "cpp@1"
+   "cpp": "cpp@2"
   },
-  "config": "trial:.codehealth/config.toml",
-  "repo": "amr-ratchet",
-  "ref": "000dd0f608cae9018c85a74a892efa8b8eecc28d",
+  "config": "c4609cf6055da1d2be8b184024a3d5a55d22befe:.codehealth/config.toml",
+  "repo": "amr-cpp2",
+  "ref": "c4609cf6055da1d2be8b184024a3d5a55d22befe",
   "schema": 1
  },
  "totals": {
   "files": 46,
   "functions": 1066,
   "nloc": 14409,
-  "debt": 729.1,
-  "debt_per_kloc": 50.6,
-  "health": 6.94,
+  "debt": 731.1,
+  "debt_per_kloc": 50.74,
+  "health": 6.92,
   "functions_with_debt": 119,
   "brain_functions": 3,
   "file_smells": 16,
-  "errors": 0
+  "errors": 0,
+  "headline": {
+   "score": 8.01,
+   "debt": 714.3,
+   "fn_nloc": 12367,
+   "debt_per_kloc": 57.76,
+   "k": 260.0,
+   "exclude_zones": []
+  }
  },
  "files": {
   "benchmarks/bench_amr_flow.cpp": {
@@ -2202,11 +2210,11 @@
    "path": "include/peclet/amr/cut_cell.hpp",
    "nloc": 598,
    "error": null,
-   "debt": 33.3,
+   "debt": 36.3,
    "file_smells": [],
    "dup_fraction": 0.0,
    "dup_lines": 0,
-   "health": 5.9,
+   "health": 5.7,
    "functions": [
     {
      "name": "peclet::amr::cc::poly_abs",
@@ -3021,12 +3029,13 @@
      "nloc": 87,
      "ccn": 26,
      "nesting": 3,
-     "params": 5,
+     "params": 8,
      "captures": 0,
-     "debt": 17.7,
+     "debt": 20.7,
      "debt_parts": {
       "ccn": 16.0,
-      "nloc": 1.7
+      "nloc": 1.7,
+      "params": 3.0
      },
      "brain": true,
      "zone": "host"
@@ -6189,7 +6198,7 @@
    "path": "include/peclet/amr/flow.hpp",
    "nloc": 1920,
    "error": null,
-   "debt": 118.5,
+   "debt": 117.0,
    "file_smells": [
     "large_file"
    ],
@@ -6481,9 +6490,9 @@
      "nesting": 0,
      "params": 11,
      "captures": 0,
-     "debt": 6.0,
+     "debt": 5.25,
      "debt_parts": {
-      "params": 6.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "host"
@@ -6517,9 +6526,9 @@
      "nesting": 0,
      "params": 11,
      "captures": 0,
-     "debt": 6.0,
+     "debt": 5.25,
      "debt_parts": {
-      "params": 6.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "host"
@@ -9666,13 +9675,13 @@
    "path": "include/peclet/amr/ghost_projection_sampled.hpp",
    "nloc": 1090,
    "error": null,
-   "debt": 181.9,
+   "debt": 182.15,
    "file_smells": [
     "large_file"
    ],
    "dup_fraction": 0.077,
    "dup_lines": 84,
-   "health": 3.6,
+   "health": 3.4,
    "functions": [
     {
      "name": "peclet::amr::detail::gpsSolveDense",
@@ -9699,12 +9708,13 @@
      "nloc": 70,
      "ccn": 17,
      "nesting": 5,
-     "params": 4,
+     "params": 6,
      "captures": 0,
-     "debt": 13.0,
+     "debt": 14.0,
      "debt_parts": {
       "ccn": 7.0,
-      "nesting": 6.0
+      "nesting": 6.0,
+      "params": 1.0
      },
      "brain": false,
      "zone": "host"
@@ -9717,7 +9727,7 @@
      "nloc": 16,
      "ccn": 2,
      "nesting": 1,
-     "params": 3,
+     "params": 4,
      "captures": 0,
      "debt": 0,
      "debt_parts": {},
@@ -9751,11 +9761,11 @@
      "nesting": 3,
      "params": 11,
      "captures": 0,
-     "debt": 130.3,
+     "debt": 129.55,
      "debt_parts": {
       "ccn": 91.0,
       "nloc": 33.3,
-      "params": 6.0
+      "params": 5.25
      },
      "brain": true,
      "zone": "host"
@@ -9862,7 +9872,7 @@
      "nloc": 21,
      "ccn": 6,
      "nesting": 2,
-     "params": 4,
+     "params": 5,
      "captures": 0,
      "debt": 0,
      "debt_parts": {},
@@ -11483,7 +11493,7 @@
    "path": "include/peclet/amr/momentum_assembly.hpp",
    "nloc": 175,
    "error": null,
-   "debt": 5.0,
+   "debt": 5.25,
    "file_smells": [],
    "dup_fraction": 0.0,
    "dup_lines": 0,
@@ -11572,11 +11582,11 @@
      "nloc": 7,
      "ccn": 1,
      "nesting": 0,
-     "params": 10,
+     "params": 11,
      "captures": 0,
-     "debt": 5.0,
+     "debt": 5.25,
      "debt_parts": {
-      "params": 5.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "host"
@@ -17179,7 +17189,8 @@
    "nloc": 1712,
    "health": 8.41,
    "file_smells": 1,
-   "errors": 0
+   "errors": 0,
+   "score": 9.89
   },
   "device": {
    "functions": 118,
@@ -17192,20 +17203,22 @@
    "nloc": 0,
    "health": 10.0,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": 7.81
   },
   "host": {
    "functions": 767,
    "fn_nloc": 10076,
-   "debt": 649.3,
-   "debt_per_kloc": 64.44,
+   "debt": 651.3,
+   "debt_per_kloc": 64.64,
    "functions_with_debt": 104,
    "brain_functions": 3,
    "files": 41,
    "nloc": 12697,
-   "health": 6.74,
+   "health": 6.72,
    "file_smells": 15,
-   "errors": 0
+   "errors": 0,
+   "score": 7.8
   }
  }
 }
