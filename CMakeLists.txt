@@ -70,6 +70,24 @@ peclet_require_kokkos()
 peclet_sibling_include(peclet-core   "${PECLET_CORE_TAG}"   "../core"   PECLET_CORE_INCLUDE)
 peclet_sibling_include(peclet-morton "${PECLET_MORTON_TAG}" "../morton" PECLET_MORTON_INCLUDE)
 
+# Host floating-point contraction (the rule core and flow follow, suite/docs/DECISIONS.md "Host
+# launch rule" and "core host builds compile with -ffp-contract=off"): on a HOST Kokkos backend (no
+# CUDA, no HIP) every amr target -- the Python module, the tests and the benchmarks, which is why
+# this is directory-scoped and precedes them -- compiles with -ffp-contract=off, so no compiler
+# default can fuse a*b+c into an FMA. Where GCC's default -ffp-contract=fast fuses depends on the
+# inlining context: a verbatim split of buildGhostOverlaySampled once changed the module's state
+# hashes, and with the flag base and head were identical. With contraction off, the module's -mfma
+# (below) only turns the explicit std::fma of core's scene layer into an instruction instead of a
+# libm call. Device builds are untouched: nvcc keeps --fmad=true for device code.
+set(_peclet_amr_host_backend OFF)
+if(NOT Kokkos_ENABLE_CUDA AND NOT Kokkos_ENABLE_HIP)
+  set(_peclet_amr_host_backend ON)
+endif()
+if(_peclet_amr_host_backend AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+  message(STATUS "peclet-amr: host build -> -ffp-contract=off")
+endif()
+
 # --- Header-only library target: peclet::amr = include/ + core + morton + Kokkos (+ MPI). ---
 add_library(peclet_amr INTERFACE)
 add_library(peclet::amr ALIAS peclet_amr)
