@@ -286,49 +286,116 @@ inline auto makeBinaryOpenFnMixed(const BlockOctree<3, Bits>& t, const AmrPoisso
   };
 }
 
-/// Build the sampled overlay. Rows: fluid-centered leaves that are non-clean under the
-/// canonical/virtual classification (see header). Requires pres.init done; does NOT require
-/// openness built (the canonical rule is self-computed from the SDF).
+namespace detail {
+
+/// The frames of the sampled builder (see `buildGhostOverlaySampled`): geometry at GLOBAL world
+/// points, `probeSlot` at BLOCK-LOCAL fine coords (`shiftG` = this block's global fine origin,
+/// `gfine` = the whole domain's fine extent), plus the cloud's per-axis order-key bins and
+/// minimum-image period.
 ///
-/// DISTRIBUTED (rung D1). Two frames meet in this builder and they only coincide single-rank:
-/// geometry is evaluated at GLOBAL world points (so every rank samples the SDF at bit-identical
-/// coordinates — `AmrPoisson::setFrameShift`'s contract), while `probeSlot` takes BLOCK-LOCAL fine
-/// coords. `frameShift` is this block's global fine origin and `globalFine` the whole domain's
-/// fine extent; both default to the single-rank values (zero shift, the block's own extent), which
-/// makes every expression below reduce to what it was, bit for bit.
+/// ---- DD1 (docs/amr_march_perf_and_distributed_plan.md): the LS cloud candidates are a
+/// DETERMINISTIC PROBE SET, not a search over the local leaf array.
 ///
-/// `discovery` (D3 setup-cost fix; prepareDistributed's fixpoint rounds ONLY, never the real
-/// build): probe-only mode. The control flow — every SDF evaluation, every gate, every probe —
-/// is IDENTICAL to a real build, so the miss set registered through the resolver seam is a
-/// superset of what the real build needs (the descent additionally splits pending regions), but
-/// the least-squares work whose results a discovery round discards is skipped: no candidate
-/// collection, no sort, no normal matrix, no solve, no second (degree-1) descent of the same box,
-/// no pass 2, no census print. If discovery ever under-probed, the real build would hit
-/// `LeafHalo::resolve: unknown coord after finalize()` — a throw, never silent corruption.
-template <unsigned Bits, class SdfFn>
-inline GhostOverlaySampled buildGhostOverlaySampled(
-    const BlockOctree<3, Bits>& t, const AmrPoisson<3, Bits>& pres, SdfFn&& sdf, int matrixOrder,
-    int rhsOrder, Vec<3> origin = Vec<3>{}, const std::array<long, 3>* globalFine = nullptr,
-    std::array<long, 3> frameShift = {}, bool discovery = false, double rhoFactor = 2.2,
-    long maxSamples = 0) {
-  GhostOverlaySampled ov;
-  const Index n = t.numLeaves();
-  // Phase 3 (`docs/amr_anisotropic.md` §5): the ROOT spacing per axis. `pres.h0()` already is
-  // it; recovering it from `cellWidth(0)` (as this line did) only ever worked because the cells
-  // were cubes.
-  const Vec<3> h0 = pres.h0();
-  const auto fe = pres.fineExt();
-  const std::array<long, 3> shiftG = frameShift;
-  const std::array<long, 3> gfine =
-      globalFine ? *globalFine
-                 : std::array<long, 3>{static_cast<long>(fe[0]), static_cast<long>(fe[1]),
-                                       static_cast<long>(fe[2])};
-  // World position -> block-local fine coord (the probe frame). Single-rank the shift is 0.
-  auto probeCoord = [&](const Vec<3>& p, long q[3]) {
+/// The set a cloud must contain is "every fluid leaf whose CENTER lies within rho of the sample
+/// position" — a pure function of (octree, geometry). The old hash-bin search enumerated it by
+/// walking THIS RANK's leaf array, which would make the cloud decomposition-DEPENDENT near a
+/// block boundary (D6 forbids that). It is now enumerated by `detail::forEachCoveringSlot`, a
+/// coordinate-space descent through `pres.probeSlot` — the route every other builder already uses
+/// to reach across ranks.
+///
+/// ORDER is contractual: it fixes the floating-point value of the normal-matrix sums and hence
+/// the weights. The enumeration is therefore re-sorted into the OLD bin traversal order — bins of
+/// 4*h0 in (bx, by, bz) loop order, and within a bin ascending Morton code of the leaf's global
+/// lo corner. That is bit-for-bit the old order (the leaf array is Z-order sorted, so ascending
+/// code == ascending leaf index) and, unlike the leaf index, it is the same under any
+/// decomposition.
+///
+/// The bins survive DD1 only as that order key, but `domain` below is also the minimum-image
+/// PERIOD of the cloud metric, so it has to be the true one: F2 (§Findings, fixed on main before
+/// this rung) derived it from the max leaf bound, which is INCLUSIVE, and the truncating /4 then
+/// lost a whole bin — 4 fine cells short at every power-of-two domain. It is the octree's fine
+/// extent, the period probeSlot and every other wrap already use. Single-rank the block IS the
+/// domain; distributed (D1) it is `gfine`, the GLOBAL fine extent — a per-rank period would be
+/// F2 all over again, in a decomposition-dependent coat.
+/// AM4 (`docs/amr_anisotropic.md` §5): the ORDER-KEY bins and the minimum-image PERIOD both
+/// become per-axis. `hb[d] = 4*h0[d]` keeps a bin four fine cells wide on every axis (so the
+/// traversal order is the old one on a cubic grid, bit for bit), and the period is the true
+/// world extent of each axis. NOTE the old single `domain` was the LONGEST axis's period, which
+/// is wrong for the shorter axes of a NON-CUBIC brick whenever a cloud straddles the periodic
+/// boundary there — pre-announced in the design note as the one place a bit can legitimately
+/// move, and it moves toward the correct value.
+struct GpsFrame {
+  Vec<3> origin;
+  Vec<3> h0;
+  std::array<long, 3> shiftG;
+  std::array<long, 3> gfine;
+  double hb[3];
+  double domain[3];
+  long nbx;  ///< bin-index stride (order key only)
+
+  GpsFrame(const Vec<3>& origin_, const Vec<3>& h0_, const std::array<long, 3>& shiftG_,
+           const std::array<long, 3>& gfine_)
+      : origin(origin_), h0(h0_), shiftG(shiftG_), gfine(gfine_) {
+    long nb[3];
+    for (int d = 0; d < 3; ++d) {
+      hb[d] = 4.0 * h0[d];
+      nb[d] = std::max<long>(1, gfine[d] / 4);
+      domain[d] = static_cast<double>(gfine[d]) * h0[d];
+    }
+    nbx = std::max(std::max(nb[0], nb[1]), nb[2]);
+  }
+
+  /// World position -> block-local fine coord (the probe frame). Single-rank the shift is 0.
+  void probeCoord(const Vec<3>& p, long q[3]) const {
     for (int d = 0; d < 3; ++d)
       q[d] = static_cast<long>(std::floor((p[d] - origin[d]) / h0[d])) - shiftG[d];
-  };
+  }
 
+  /// The block-local coord of p's canonical (domain-wrapped) image (`forEachCoveringSlot`'s wrap).
+  std::array<long, 3> wrapLocal(const std::array<long, 3>& p) const {
+    std::array<long, 3> q{};
+    for (int d = 0; d < 3; ++d) {
+      const long g = p[d] + shiftG[d];
+      q[d] = ((g % gfine[d]) + gfine[d]) % gfine[d] - shiftG[d];
+    }
+    return q;
+  }
+
+  /// Minimum image of the axis-d offset `del` under the domain period.
+  double minImage(double del, int d) const {
+    if (del > 0.5 * domain[d])
+      del -= domain[d];
+    if (del < -0.5 * domain[d])
+      del += domain[d];
+    return del;
+  }
+};
+
+/// Leaf centers + fluid flags of every slot a cloud can reach: the local leaves [0, n) and the
+/// GHOST tail [n, n+nGhost) (empty single-rank).
+struct GpsLeafGeometry {
+  Index n = 0;
+  std::vector<Vec<3>> cen;
+  std::vector<char> fluid;
+  std::vector<Vec<3>> cenG;
+  std::vector<char> fluidG;
+
+  const Vec<3>& centerOf(Index j) const {
+    return j < n ? cen[static_cast<std::size_t>(j)] : cenG[static_cast<std::size_t>(j - n)];
+  }
+  char fluidOf(Index j) const {
+    return j < n ? fluid[static_cast<std::size_t>(j)] : fluidG[static_cast<std::size_t>(j - n)];
+  }
+};
+
+template <unsigned Bits, class SdfFn>
+inline GpsLeafGeometry gpsLeafGeometry(const BlockOctree<3, Bits>& t,
+                                       const AmrPoisson<3, Bits>& pres, SdfFn& sdf,
+                                       const GpsFrame& fr) {
+  const Index n = t.numLeaves();
+  const Vec<3>& origin = fr.origin;
+  const Vec<3>& h0 = fr.h0;
+  const std::array<long, 3>& shiftG = fr.shiftG;
   // Leaf centers + fluid flags. Host-parallel (rung 4): per-leaf disjoint writes.
   std::vector<Vec<3>> cen(static_cast<std::size_t>(n));
   std::vector<char> fluid(static_cast<std::size_t>(n));
@@ -359,73 +426,43 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
     cenG[static_cast<std::size_t>(g)] = c;
     fluidG[static_cast<std::size_t>(g)] = sdf(c) > 0.0 ? 1 : 0;
   }
-  auto centerOf = [&](Index j) -> const Vec<3>& {
-    return j < n ? cen[static_cast<std::size_t>(j)] : cenG[static_cast<std::size_t>(j - n)];
-  };
-  auto fluidOf = [&](Index j) -> char {
-    return j < n ? fluid[static_cast<std::size_t>(j)] : fluidG[static_cast<std::size_t>(j - n)];
-  };
+  return GpsLeafGeometry{n, std::move(cen), std::move(fluid), std::move(cenG), std::move(fluidG)};
+}
 
-  // ---- DD1 (docs/amr_march_perf_and_distributed_plan.md): the LS cloud candidates are a
-  // DETERMINISTIC PROBE SET, not a search over the local leaf array.
-  //
-  // The set a cloud must contain is "every fluid leaf whose CENTER lies within rho of the sample
-  // position" — a pure function of (octree, geometry). The old hash-bin search enumerated it by
-  // walking THIS RANK's leaf array, which would make the cloud decomposition-DEPENDENT near a
-  // block boundary (D6 forbids that). It is now enumerated by `detail::forEachCoveringSlot`, a
-  // coordinate-space descent through `pres.probeSlot` — the route every other builder already uses
-  // to reach across ranks.
-  //
-  // ORDER is contractual: it fixes the floating-point value of the normal-matrix sums and hence
-  // the weights. The enumeration is therefore re-sorted into the OLD bin traversal order — bins of
-  // 4*h0 in (bx, by, bz) loop order, and within a bin ascending Morton code of the leaf's global
-  // lo corner. That is bit-for-bit the old order (the leaf array is Z-order sorted, so ascending
-  // code == ascending leaf index) and, unlike the leaf index, it is the same under any
-  // decomposition.
-  //
-  // The bins survive DD1 only as that order key, but `domain` below is also the minimum-image
-  // PERIOD of the cloud metric, so it has to be the true one: F2 (§Findings, fixed on main before
-  // this rung) derived it from the max leaf bound, which is INCLUSIVE, and the truncating /4 then
-  // lost a whole bin — 4 fine cells short at every power-of-two domain. It is the octree's fine
-  // extent, the period probeSlot and every other wrap already use. Single-rank the block IS the
-  // domain; distributed (D1) it is `gfine`, the GLOBAL fine extent — a per-rank period would be
-  // F2 all over again, in a decomposition-dependent coat.
-  // AM4 (`docs/amr_anisotropic.md` §5): the ORDER-KEY bins and the minimum-image PERIOD both
-  // become per-axis. `hb[d] = 4*h0[d]` keeps a bin four fine cells wide on every axis (so the
-  // traversal order is the old one on a cubic grid, bit for bit), and the period is the true
-  // world extent of each axis. NOTE the old single `domain` was the LONGEST axis's period, which
-  // is wrong for the shorter axes of a NON-CUBIC brick whenever a cloud straddles the periodic
-  // boundary there — pre-announced in the design note as the one place a bit can legitimately
-  // move, and it moves toward the correct value.
-  double hb[3], domain[3];
-  long nb[3];
-  for (int d = 0; d < 3; ++d) {
-    hb[d] = 4.0 * h0[d];
-    nb[d] = std::max<long>(1, gfine[d] / 4);
-    domain[d] = static_cast<double>(gfine[d]) * h0[d];
-  }
-  const long nbx = std::max(std::max(nb[0], nb[1]), nb[2]);  // bin-index stride (order key only)
-  auto wrapLocal = [gfine, shiftG](const std::array<long, 3>& p) {
-    std::array<long, 3> q{};
-    for (int d = 0; d < 3; ++d) {
-      const long g = p[d] + shiftG[d];
-      q[d] = ((g % gfine[d]) + gfine[d]) % gfine[d] - shiftG[d];
-    }
-    return q;
-  };
+/// One accepted row of PASS 1, staged per leaf (see `buildGhostOverlaySampled`, rung 4).
+struct GpsRowStage {
+  Index cell = 0;
+  float rescale = 0.0f;
+  int8_t coupled = 0;
+  int8_t state[6] = {};
+  float th[6] = {};
+  float w_bc[6] = {};
+  float w_n1[6] = {};
+  float w_n2[6] = {};
+  float wm_n1[6] = {};
+  float wm_n2[6] = {};
+  double invh[3] = {0.0, 0.0, 0.0};  ///< Phase 3: 1/cellWidth per axis
+  int8_t sampFluid[15] = {};
+  Index sampCnt[15] = {};
+  std::vector<Index> sIdx;
+  std::vector<double> sW;
+  long nIdentity = 0;
+  long nLS2 = 0;
+  long nLS1 = 0;
+  long nDegraded = 0;
+  long nSolidSlot = 0;
+};
+
+/// The least-squares sample cloud: candidates in the canonical (bin, Morton) order of `GpsFrame`,
+/// the LS weights, and the LS2 -> LS1 -> degraded cascade of one chain slot.
+///
+/// ---- M2a cloud-economy knobs (both default to the shipped behaviour exactly; see
+/// `buildGhostOverlaySampled`): `rhoFactor` the radius factor (rho = factor * max(h, H)),
+/// `maxN` keep only the N nearest candidates (0 = no cap). `discovery`: probe-only mode.
+template <unsigned Bits>
+struct GpsCloud {
   using Oct = BlockOctree<3, Bits>;
   using Code = typename Oct::Code;
-  // The order key: the Morton code of the slot's GLOBAL lo corner. `loOf` serves local leaves and
-  // ghosts alike (a ghost's lo IS its owner's, in this block's frame), so the key of a leaf is the
-  // same number on every rank that can see it — which is what makes the cloud's accumulation order
-  // decomposition-independent (D6) rather than merely deterministic.
-  auto keyOf = [&](Index j) {
-    const auto lo = pres.loOf(j);
-    std::array<typename Oct::Coord, 3> q{};
-    for (int d = 0; d < 3; ++d)
-      q[d] = static_cast<typename Oct::Coord>(lo[d] + shiftG[d]);
-    return Oct::M::encode(q).code();
-  };
   struct Cand {
     long bin;
     Code key;
@@ -433,43 +470,42 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
     double d2;
   };
 
-  // ---- M2a cloud-economy knobs (both default to the shipped behaviour exactly) -----------------
-  // A degree-2 least squares needs 12 points; the shipped radius gathers 95-162 (M1). The two
-  // arguments let the cloud-economy study vary the sampling without touching production defaults:
-  //   rhoFactor   radius factor, default 2.2  (rho = factor * max(h, H))
-  //   maxSamples  keep only the N nearest candidates, default 0 = no cap
-  // (AmrFlow::setGhostSampled(on, rho, maxSamples) / Python set_ghost_sampled(on, rho=,
-  // max_samples=); until 2026-09-10 these were the PECLET_CORE_GPS_RHO / _MAXN environment
-  // variables — QUALITY_PLAN D3 makes every result-changing knob an explicit argument.)
-  // The cap selects by (distance^2, then global Morton key) — a total order that is a pure
-  // function of geometry, so the kept SET is decomposition-independent like everything else here;
-  // the kept candidates are then emitted in the unchanged canonical (bin, Morton) order, so the
-  // accumulation discipline is untouched. Capping changes the WEIGHTS, which is exactly what the
-  // study measures — it is never on by default.
-  const double gpsRhoFactor = rhoFactor > 0.0 ? rhoFactor : 2.2;
-  const long gpsMaxN = maxSamples > 0 ? maxSamples : 0;
+  const AmrPoisson<3, Bits>& pres;
+  const GpsLeafGeometry& geo;
+  const GpsFrame& fr;
+  double rhoFactor;
+  long maxN;
+  bool discovery;
 
-  // LS functional at world position p, degree deg, radius rho, scale H: returns the (idx, w)
-  // list. Weight vector w_j = mono(d_j) . M^{-1} e0 with M the normal matrix.
-  // AM3 (`docs/amr_anisotropic.md` §5): the cloud metric is the INDEX-SPACE one — the ball
-  // `sum_d (del_d/rho_d)^2 <= 1` with `rho_d` the radius factor times the coarser of the two
-  // widths ON AXIS d, and the monomials built on `del_d/H_d`. The degree-2 polynomial space is
-  // closed under a per-axis scaling, so this is the SAME least-squares functional as the cubic
-  // one up to round-off, and bitwise identical when the three spacings agree.
-  auto lsFunctional = [&](const Vec<3>& p, const double rho[3], const double H[3], int deg,
-                          std::vector<Index>& idx, std::vector<double>& w) -> bool {
-    idx.clear();
-    w.clear();
+  // The order key: the Morton code of the slot's GLOBAL lo corner. `loOf` serves local leaves and
+  // ghosts alike (a ghost's lo IS its owner's, in this block's frame), so the key of a leaf is the
+  // same number on every rank that can see it — which is what makes the cloud's accumulation order
+  // decomposition-independent (D6) rather than merely deterministic.
+  Code keyOf(Index j) const {
+    const auto lo = pres.loOf(j);
+    std::array<typename Oct::Coord, 3> q{};
+    for (int d = 0; d < 3; ++d)
+      q[d] = static_cast<typename Oct::Coord>(lo[d] + fr.shiftG[d]);
+    return Oct::M::encode(q).code();
+  }
+
+  /// Cloud candidates at world position p, radius rho: every fluid slot whose center is inside
+  /// the axis-scaled ball, capped to the nearest maxN, sorted by (bin, Morton key). False in a
+  /// discovery round (the misses are registered, nothing is collected).
+  bool candidates(const Vec<3>& p, const double rho[3], std::vector<Cand>& cand) const {
+    const Vec<3>& origin = fr.origin;
+    const Vec<3>& h0 = fr.h0;
     // (1) every leaf overlapping the fine-cell box that contains the ball (a leaf whose center is
     //     in the ball contains that center, so it overlaps the box).
-    long qlo[3], qhi[3];
+    long qlo[3];
+    long qhi[3];
     for (int d = 0; d < 3; ++d) {
-      qlo[d] = static_cast<long>(std::floor((p[d] - origin[d] - rho[d]) / h0[d])) - shiftG[d];
-      qhi[d] = static_cast<long>(std::floor((p[d] - origin[d] + rho[d]) / h0[d])) - shiftG[d];
+      qlo[d] = static_cast<long>(std::floor((p[d] - origin[d] - rho[d]) / h0[d])) - fr.shiftG[d];
+      qhi[d] = static_cast<long>(std::floor((p[d] - origin[d] + rho[d]) / h0[d])) - fr.shiftG[d];
     }
     std::vector<Index> slots;
     detail::forEachCoveringSlot(
-        pres, qlo, qhi, wrapLocal,
+        pres, qlo, qhi, [&](const std::array<long, 3>& q) { return fr.wrapLocal(q); },
         [&](Index s) {
           if (!discovery)
             slots.push_back(s);
@@ -480,78 +516,104 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
     std::sort(slots.begin(), slots.end());
     slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
     // (2) keep the fluid ones whose center is inside the ball (the old predicate, verbatim).
-    std::vector<Cand> cand;
     cand.reserve(slots.size());
     for (Index j : slots) {
       if (j < 0)
         continue;  // kPending: a discovery round; this pass's result is discarded anyway
-      if (!fluidOf(j))
+      if (!geo.fluidOf(j))
         continue;
-      double r2 = 0, q2 = 0;
+      double r2 = 0;
+      double q2 = 0;
       for (int d = 0; d < 3; ++d) {
-        double del = centerOf(j)[d] - p[d];
-        if (del > 0.5 * domain[d])
-          del -= domain[d];
-        if (del < -0.5 * domain[d])
-          del += domain[d];
+        const double del = fr.minImage(geo.centerOf(j)[d] - p[d], d);
         r2 += del * del;  // the (distance^2) tie-break key of the nearest-N cap
         const double u = del / rho[d];
         q2 += u * u;  // the axis-scaled ball predicate
       }
       if (q2 > 1.0)
         continue;
-      const Vec<3>& cj = centerOf(j);
-      const long bx = static_cast<long>((cj[0] - origin[0]) / hb[0]) % nbx;
-      const long by = static_cast<long>((cj[1] - origin[1]) / hb[1]) % nbx;
-      const long bz = static_cast<long>((cj[2] - origin[2]) / hb[2]) % nbx;
-      cand.push_back(Cand{(bz * nbx + by) * nbx + bx, keyOf(j), j, r2});
+      const Vec<3>& cj = geo.centerOf(j);
+      const long bx = static_cast<long>((cj[0] - origin[0]) / fr.hb[0]) % fr.nbx;
+      const long by = static_cast<long>((cj[1] - origin[1]) / fr.hb[1]) % fr.nbx;
+      const long bz = static_cast<long>((cj[2] - origin[2]) / fr.hb[2]) % fr.nbx;
+      cand.push_back(Cand{(bz * fr.nbx + by) * fr.nbx + bx, keyOf(j), j, r2});
     }
-    if (gpsMaxN > 0 && static_cast<long>(cand.size()) > gpsMaxN) {
+    if (maxN > 0 && static_cast<long>(cand.size()) > maxN) {
       // nearest-N by (distance^2, global Morton key): a strict, geometry-only total order.
       std::nth_element(
-          cand.begin(), cand.begin() + gpsMaxN, cand.end(),
+          cand.begin(), cand.begin() + maxN, cand.end(),
           [](const Cand& a, const Cand& b) { return a.d2 != b.d2 ? a.d2 < b.d2 : a.key < b.key; });
-      cand.resize(static_cast<std::size_t>(gpsMaxN));
+      cand.resize(static_cast<std::size_t>(maxN));
     }
     std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
       return a.bin != b.bin ? a.bin < b.bin : a.key < b.key;
     });
-    // (3) emit in the canonical bin traversal order.
-    std::vector<Index> pts;
+    return true;
+  }
+
+  /// (3) the candidates' slots in the canonical bin traversal order.
+  void canonicalOrder(const Vec<3>& p, const double rho[3], const std::vector<Cand>& cand,
+                      std::vector<Index>& pts) const {
+    const long nbx = fr.nbx;
     pts.reserve(cand.size());
-    long lo[3], hi[3];
+    long lo[3];
+    long hi[3];
     for (int d = 0; d < 3; ++d) {
-      lo[d] = static_cast<long>(std::floor((p[d] - origin[d] - rho[d]) / hb[d]));
-      hi[d] = static_cast<long>(std::floor((p[d] - origin[d] + rho[d]) / hb[d]));
+      lo[d] = static_cast<long>(std::floor((p[d] - fr.origin[d] - rho[d]) / fr.hb[d]));
+      hi[d] = static_cast<long>(std::floor((p[d] - fr.origin[d] + rho[d]) / fr.hb[d]));
     }
     for (long bx = lo[0]; bx <= hi[0]; ++bx)
       for (long by = lo[1]; by <= hi[1]; ++by)
         for (long bz = lo[2]; bz <= hi[2]; ++bz) {
-          const long wx = (bx % nbx + nbx) % nbx, wy = (by % nbx + nbx) % nbx,
-                     wz = (bz % nbx + nbx) % nbx;
+          const long wx = (bx % nbx + nbx) % nbx;
+          const long wy = (by % nbx + nbx) % nbx;
+          const long wz = (bz % nbx + nbx) % nbx;
           const long bl = (wz * nbx + wy) * nbx + wx;
           auto it = std::lower_bound(cand.begin(), cand.end(), bl,
                                      [](const Cand& c, long v) { return c.bin < v; });
           for (; it != cand.end() && it->bin == bl; ++it)
             pts.push_back(it->slot);
         }
+  }
+
+  /// The monomials of slot j's minimum-image offset from p, scaled per axis by H; returns their
+  /// count.
+  int monomials(Index j, const Vec<3>& p, const double H[3], int deg, double* mono) const {
+    double d[3];
+    for (int dd = 0; dd < 3; ++dd) {
+      const double del = fr.minImage(geo.centerOf(j)[dd] - p[dd], dd);
+      d[dd] = del / H[dd];
+    }
+    int nm = 0;
+    detail::gpsMonomials(d, deg, mono, nm);
+    return nm;
+  }
+
+  /// LS functional at world position p, degree deg, radius rho, scale H: returns the (idx, w)
+  /// list. Weight vector w_j = mono(d_j) . M^{-1} e0 with M the normal matrix.
+  /// AM3 (`docs/amr_anisotropic.md` §5): the cloud metric is the INDEX-SPACE one — the ball
+  /// `sum_d (del_d/rho_d)^2 <= 1` with `rho_d` the radius factor times the coarser of the two
+  /// widths ON AXIS d, and the monomials built on `del_d/H_d`. The degree-2 polynomial space is
+  /// closed under a per-axis scaling, so this is the SAME least-squares functional as the cubic
+  /// one up to round-off, and bitwise identical when the three spacings agree.
+  bool functional(const Vec<3>& p, const double rho[3], const double H[3], int deg,
+                  std::vector<Index>& idx, std::vector<double>& w) const {
+    idx.clear();
+    w.clear();
+    std::vector<Cand> cand;
+    if (!candidates(p, rho, cand))
+      return false;
+    std::vector<Index> pts;
+    canonicalOrder(p, rho, cand, pts);
     const int need = deg >= 2 ? 12 : 5;
     if (static_cast<long>(pts.size()) < need)
       return false;
-    double A[100] = {}, e0[10] = {};
+    double A[100] = {};
+    double e0[10] = {};
     int nm = 0;
     double mono[10];
     for (Index j : pts) {
-      double d[3];
-      for (int dd = 0; dd < 3; ++dd) {
-        double del = centerOf(j)[dd] - p[dd];
-        if (del > 0.5 * domain[dd])
-          del -= domain[dd];
-        if (del < -0.5 * domain[dd])
-          del += domain[dd];
-        d[dd] = del / H[dd];
-      }
-      detail::gpsMonomials(d, deg, mono, nm);
+      nm = monomials(j, p, H, deg, mono);
       for (int r = 0; r < nm; ++r)
         for (int c = 0; c < nm; ++c)
           A[r * nm + c] += mono[r] * mono[c];
@@ -560,16 +622,7 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
     if (!detail::gpsSolveDense(nm, A, e0))
       return false;
     for (Index j : pts) {
-      double d[3];
-      for (int dd = 0; dd < 3; ++dd) {
-        double del = centerOf(j)[dd] - p[dd];
-        if (del > 0.5 * domain[dd])
-          del -= domain[dd];
-        if (del < -0.5 * domain[dd])
-          del += domain[dd];
-        d[dd] = del / H[dd];
-      }
-      detail::gpsMonomials(d, deg, mono, nm);
+      nm = monomials(j, p, H, deg, mono);
       double wj = 0;
       for (int k = 0; k < nm; ++k)
         wj += mono[k] * e0[k];
@@ -577,225 +630,219 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
       w.push_back(wj);
     }
     return true;
-  };
+  }
 
-  ov.rowOf.assign(static_cast<std::size_t>(n), -1);
-  ov.sampStart.assign(1, 0);
-  std::vector<Index> sIdx;
-  std::vector<double> sW;
-
-  // ---- Rung 4 (setup-parallel plan, D2's third pattern): the single sequential-append pass is
-  // split in two. PASS 1 (below, host-parallel) does ALL the geometry per leaf and stages an
-  // accepted row into that leaf's OWN heap-allocated RowStage — nothing is appended to `ov`, so
-  // there is no `slot = ov.base.n` cursor to serialize on. PASS 2 (serial, after) walks the
-  // leaves IN ORDER and appends the staged rows, which reproduces today's row order and CSR slot
-  // order EXACTLY: row order = leaf order, and within a row the 15 chain slots in (a, q) order
-  // with each slot's entries in the order lsFunctional produced them. Nothing is classified
-  // twice — the plan permits it (row state is a pure function of geometry) but staging is
-  // cheaper.
-  //
-  // Only ~13% of leaves become rows, so stages are allocated per accepted row (a null pointer for
-  // every clean/solid leaf) rather than as a dense array.
-  //
-  // NOTE the cloud's candidate ORDER sets the order the LS normal-matrix sums are accumulated,
-  // i.e. the floating-point value of the weights; DD1's canonical (bin, Morton) sort above pins it
-  // independently of both the thread schedule and the decomposition.
-  struct RowStage {
-    Index cell = 0;
-    float rescale = 0.0f;
-    int8_t coupled = 0;
-    int8_t state[6] = {};
-    float th[6] = {}, w_bc[6] = {}, w_n1[6] = {}, w_n2[6] = {}, wm_n1[6] = {}, wm_n2[6] = {};
-    double invh[3] = {0.0, 0.0, 0.0};  ///< Phase 3: 1/cellWidth per axis
-    int8_t sampFluid[15] = {};
-    Index sampCnt[15] = {};
-    std::vector<Index> sIdx;
-    std::vector<double> sW;
-    long nIdentity = 0, nLS2 = 0, nLS1 = 0, nDegraded = 0, nSolidSlot = 0;
-  };
-  std::vector<std::unique_ptr<RowStage>> stages(static_cast<std::size_t>(n));
-  // Per-leaf census slots for the two counters that are tallied over EVERY fluid leaf (clean rows
-  // included), summed in leaf order in pass 2 — integers, so the total is order-independent.
-  std::vector<uint8_t> sfPer(static_cast<std::size_t>(n), 0), mfPer(static_cast<std::size_t>(n), 0);
-
-  hostParFor(n, [&](Index i) {
-    if (!fluid[static_cast<std::size_t>(i)])
-      return;
-    const unsigned Li = t.level(i);
-    const double h = pres.cellWidth(i);
-    const Vec<3>& c = cen[static_cast<std::size_t>(i)];
-
-    // Virtual uniform-position float samples (theta / closure magnitudes — the D2 route).
-    // AM2 (`docs/amr_anisotropic.md` §5): a virtual sample sits `q` cells out along axis `a`, so
-    // it steps by THAT axis's cell width. Identical to the single `h` on a cubic octree.
-    float Cq[3][5], F[3][4];
-    for (int a = 0; a < 3; ++a) {
-      const double ha = pres.cellWidth(i, a);
-      for (int q = -2; q <= 2; ++q) {
-        Vec<3> p = c;
-        p[a] += static_cast<double>(q) * ha;
-        Cq[a][q + 2] = static_cast<float>(sdf(p));
-      }
-      for (int m = 0; m < 4; ++m)
-        F[a][m] = 0.5f * (Cq[a][m] + Cq[a][m + 1]);
+  /// The LS2 -> LS1 -> covering-leaf identity cascade of a fluid virtual position p of row i,
+  /// covered by slot j, appended to the row's stage. False in a discovery round.
+  bool slotCascade(Index i, Index j, const Vec<3>& p, GpsRowStage& st) const {
+    // AM3: the scale and the cloud radius are PER AXIS — the coarser of the two widths on
+    // each axis. On a cubic octree all three are the same double, so the cloud, its
+    // accumulation order and its weights are the pre-Phase-3 ones bit for bit.
+    double H[3];
+    double rho[3];
+    for (int d = 0; d < 3; ++d) {
+      const double hd = pres.cellWidth(i, d);
+      H[d] = (j >= 0) ? pres.cellWidth(j, d) : hd;
+      rho[d] = rhoFactor * std::max(hd, H[d]);
     }
-    // Canonical own-face openness (any-sub-face-open across finer neighbours): force the SIGN
-    // of the own-face F entries to the canonical rule so overlay-closed <=> binary-closed.
-    bool anyOpen[6] = {};  // slot k = 2*axis + (0 plus, 1 minus)
-    int nSub[6] = {};
-    const float si0 = static_cast<float>(sdf(c));
-    pres.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double) {
-      const int face = 2 * axis + (dir > 0 ? 0 : 1);
-      ++nSub[face];
-      if (j >= 0 && fluidOf(j)) {
-        const float sj = static_cast<float>(sdf(centerOf(j)));
-        if (0.5f * (si0 + sj) >= 0.0f)
-          anyOpen[face] = true;
-      }
-    });
-    for (int k = 0; k < 6; ++k) {
-      const int a = k / 2;
-      const int m = (k & 1) ? 1 : 2;  // minus own face = F[a][1], plus own face = F[a][2]
-      const bool virtOpen = F[a][m] >= 0.0f && Cq[a][(k & 1) ? 1 : 3] > 0.0f && Cq[a][2] > 0.0f;
-      if (virtOpen != anyOpen[k]) {
-        // Marginal face where the virtual and canonical classifications disagree: force the
-        // canonical sign (overlay-closed <=> binary-closed), keep the (small) magnitude.
-        ++sfPer[static_cast<std::size_t>(i)];
-        const float mag = std::fabs(F[a][m]) > 0.0f ? std::fabs(F[a][m]) : 1e-6f;
-        F[a][m] = anyOpen[k] ? mag : -mag;
-      }
-      if (nSub[k] > 1 && !anyOpen[k])
-        ++mfPer[static_cast<std::size_t>(i)];  // coarse face fully closed against finer neighbours
+    std::vector<Index> idx;
+    std::vector<double> w;
+    if (discovery) {
+      // Probe-only: one descent registers the box's misses; the degree-1 retry would descend
+      // the SAME box, so it is skipped along with everything below that reads the weights.
+      (void)functional(p, rho, H, 2, idx, w);
+      return false;
     }
-    // Non-clean test (canonical own faces + virtual +/-1 centers), as the classic builder.
+    if (functional(p, rho, H, 2, idx, w)) {
+      ++st.nLS2;
+    } else if (functional(p, rho, H, 1, idx, w)) {
+      ++st.nLS1;
+    } else if (j >= 0 && geo.fluidOf(j)) {
+      idx.assign(1, j);
+      w.assign(1, 1.0);
+      ++st.nDegraded;
+    } else {
+      ++st.nDegraded;  // no support at all: reads 0 (fluid-only cascade floor)
+    }
+    for (std::size_t k = 0; k < idx.size(); ++k) {
+      st.sIdx.push_back(idx[k]);
+      st.sW.push_back(w[k]);
+    }
+    return true;
+  }
+};
+
+/// A fluid leaf's virtual uniform-position float samples (theta / closure magnitudes — the D2
+/// route) with the own-face signs forced to the canonical rule, and the two per-leaf census
+/// counts of that forcing.
+struct GpsLeafFaces {
+  float Cq[3][5];
+  float F[3][4];
+  uint8_t signForced = 0;
+  uint8_t mixedFace = 0;
+
+  /// Non-clean test (canonical own faces + virtual +/-1 centers), as the classic builder.
+  bool clean() const {
     bool clean = true;
     for (int a = 0; a < 3; ++a)
       clean = clean && Cq[a][1] >= 0.0f && Cq[a][3] >= 0.0f && F[a][1] >= 0.0f && F[a][2] >= 0.0f;
-    if (clean)
-      return;
-
-    // Fill the row into a scratch ONE-row overlay (gpFillRow writes ov.field(slot), so it needs a
-    // GhostOverlayRef; slot 0 of a private overlay gives the identical arithmetic).
-    GhostOverlay one;
-    one.cell.resize(1);
-    one.rescale.resize(1);
-    one.coupled.resize(1);
-    one.state.resize(6);
-    one.th.resize(6);
-    one.w_bc.resize(6);
-    one.w_n1.resize(6);
-    one.w_n2.resize(6);
-    one.wm_n1.resize(6);
-    one.wm_n2.resize(6);
-    detail::GhostOverlayRef ref{one};
-    if (!scheme::gpFillRow(ref, 0, i, F, Cq, matrixOrder, rhsOrder))
-      return;  // rejected row: nothing staged (the old code's resize(slot) rollback)
-
-    auto st = std::make_unique<RowStage>();
-    st->cell = one.cell[0];
-    st->rescale = one.rescale[0];
-    st->coupled = one.coupled[0];
-    for (int k = 0; k < 6; ++k) {
-      st->state[k] = one.state[static_cast<std::size_t>(k)];
-      st->th[k] = one.th[static_cast<std::size_t>(k)];
-      st->w_bc[k] = one.w_bc[static_cast<std::size_t>(k)];
-      st->w_n1[k] = one.w_n1[static_cast<std::size_t>(k)];
-      st->w_n2[k] = one.w_n2[static_cast<std::size_t>(k)];
-      st->wm_n1[k] = one.wm_n1[static_cast<std::size_t>(k)];
-      st->wm_n2[k] = one.wm_n2[static_cast<std::size_t>(k)];
-    }
-    for (int a = 0; a < 3; ++a)  // Phase 3: per axis
-      st->invh[a] = 1.0 / pres.cellWidth(i, a);
-
-    // Sample functionals for the 15 chain slots.
-    for (int a = 0; a < 3; ++a)
-      for (int q = -2; q <= 2; ++q) {
-        const int sl = a * 5 + (q + 2);
-        const Index nBefore = static_cast<Index>(st->sIdx.size());
-        Vec<3> p = c;
-        p[a] += static_cast<double>(q) * pres.cellWidth(i, a);  // AM2: per-axis step
-        // Recover the covering leaf: floor the world position to fine units (a level-L cell
-        // center is lo + 0.5*2^L in fine units, so the floor lands inside the cell), then into
-        // the block-local probe frame.
-        long lcq[3];
-        probeCoord(p, lcq);
-        const std::array<long, 3> lc{lcq[0], lcq[1], lcq[2]};
-        const Index j = pres.probeSlot(lc).first;
-        const bool fluidP = sdf(p) > 0.0;
-        st->sampFluid[sl] = fluidP ? 1 : 0;
-        // `pres.levelOf`, never `t.level`: D2 made `j` an EXTENDED slot, and a ghost index
-        // read out of the local level array — silently reporting a wrong level, which sent
-        // same-level covers down the least-squares branch instead of the identity one.
-        if (q == 0 || (j >= 0 && pres.levelOf(j) == Li)) {
-          // own cell or same-level cover: identity (the classic chain; bit-identical band).
-          if (j >= 0 && fluidOf(j) == (fluidP ? 1 : 0)) {
-            st->sIdx.push_back(j);
-            st->sW.push_back(1.0);
-            ++st->nIdentity;
-          } else if (j >= 0) {
-            st->sIdx.push_back(j);  // marginal float disagreement: still the covering value
-            st->sW.push_back(1.0);
-            ++st->nIdentity;
-          }
-          st->sampCnt[sl] = static_cast<Index>(st->sIdx.size()) - nBefore;
-          continue;
-        }
-        if (!fluidP) {
-          // solid virtual position: empty functional (reads the masked 0).
-          ++st->nSolidSlot;
-          st->sampCnt[sl] = 0;
-          continue;
-        }
-        // AM3: the scale and the cloud radius are PER AXIS — the coarser of the two widths on
-        // each axis. On a cubic octree all three are the same double, so the cloud, its
-        // accumulation order and its weights are the pre-Phase-3 ones bit for bit.
-        double H[3], rho[3];
-        for (int d = 0; d < 3; ++d) {
-          const double hd = pres.cellWidth(i, d);
-          H[d] = (j >= 0) ? pres.cellWidth(j, d) : hd;
-          rho[d] = gpsRhoFactor * std::max(hd, H[d]);
-        }
-        std::vector<Index> idx;
-        std::vector<double> w;
-        if (discovery) {
-          // Probe-only: one descent registers the box's misses; the degree-1 retry would descend
-          // the SAME box, so it is skipped along with everything below that reads the weights.
-          (void)lsFunctional(p, rho, H, 2, idx, w);
-          continue;
-        }
-        if (lsFunctional(p, rho, H, 2, idx, w)) {
-          ++st->nLS2;
-        } else if (lsFunctional(p, rho, H, 1, idx, w)) {
-          ++st->nLS1;
-        } else if (j >= 0 && fluidOf(j)) {
-          idx.assign(1, j);
-          w.assign(1, 1.0);
-          ++st->nDegraded;
-        } else {
-          ++st->nDegraded;  // no support at all: reads 0 (fluid-only cascade floor)
-        }
-        for (std::size_t k = 0; k < idx.size(); ++k) {
-          st->sIdx.push_back(idx[k]);
-          st->sW.push_back(w[k]);
-        }
-        st->sampCnt[sl] = static_cast<Index>(st->sIdx.size()) - nBefore;
-      }
-    stages[static_cast<std::size_t>(i)] = std::move(st);
-  });
-
-  if (discovery) {
-    // A discovery round consumes nothing staged: the misses are in the resolver, which is the
-    // whole point. Return the empty overlay without pass 2 or the census line.
-    return ov;
+    return clean;
   }
+};
 
-  // PASS 2 (serial, order-preserving): append the staged rows in LEAF order — the row order, the
-  // 15-slot order and the sampStart/sampIdx/sampW concatenation are exactly what the old single
-  // pass produced.
+template <unsigned Bits, class SdfFn>
+inline GpsLeafFaces gpsLeafFaces(const AmrPoisson<3, Bits>& pres, const GpsLeafGeometry& geo,
+                                 SdfFn& sdf, Index i) {
+  GpsLeafFaces lf;
+  float(&Cq)[3][5] = lf.Cq;
+  float(&F)[3][4] = lf.F;
+  const Vec<3>& c = geo.cen[static_cast<std::size_t>(i)];
+  // AM2 (`docs/amr_anisotropic.md` §5): a virtual sample sits `q` cells out along axis `a`, so
+  // it steps by THAT axis's cell width. Identical to the single `h` on a cubic octree.
+  for (int a = 0; a < 3; ++a) {
+    const double ha = pres.cellWidth(i, a);
+    for (int q = -2; q <= 2; ++q) {
+      Vec<3> p = c;
+      p[a] += static_cast<double>(q) * ha;
+      Cq[a][q + 2] = static_cast<float>(sdf(p));
+    }
+    for (int m = 0; m < 4; ++m)
+      F[a][m] = 0.5f * (Cq[a][m] + Cq[a][m + 1]);
+  }
+  // Canonical own-face openness (any-sub-face-open across finer neighbours): force the SIGN
+  // of the own-face F entries to the canonical rule so overlay-closed <=> binary-closed.
+  bool anyOpen[6] = {};  // slot k = 2*axis + (0 plus, 1 minus)
+  int nSub[6] = {};
+  const float si0 = static_cast<float>(sdf(c));
+  pres.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double) {
+    const int face = 2 * axis + (dir > 0 ? 0 : 1);
+    ++nSub[face];
+    if (j >= 0 && geo.fluidOf(j)) {
+      const float sj = static_cast<float>(sdf(geo.centerOf(j)));
+      if (0.5f * (si0 + sj) >= 0.0f)
+        anyOpen[face] = true;
+    }
+  });
+  for (int k = 0; k < 6; ++k) {
+    const int a = k / 2;
+    const int m = (k & 1) ? 1 : 2;  // minus own face = F[a][1], plus own face = F[a][2]
+    const bool virtOpen = F[a][m] >= 0.0f && Cq[a][(k & 1) ? 1 : 3] > 0.0f && Cq[a][2] > 0.0f;
+    if (virtOpen != anyOpen[k]) {
+      // Marginal face where the virtual and canonical classifications disagree: force the
+      // canonical sign (overlay-closed <=> binary-closed), keep the (small) magnitude.
+      ++lf.signForced;
+      const float mag = std::fabs(F[a][m]) > 0.0f ? std::fabs(F[a][m]) : 1e-6f;
+      F[a][m] = anyOpen[k] ? mag : -mag;
+    }
+    if (nSub[k] > 1 && !anyOpen[k])
+      ++lf.mixedFace;  // coarse face fully closed against finer neighbours
+  }
+  return lf;
+}
+
+/// Fill row i's classic per-row fields into a stage, or null for a rejected row.
+template <unsigned Bits>
+inline std::unique_ptr<GpsRowStage> gpsStageRow(const AmrPoisson<3, Bits>& pres, Index i,
+                                                const GpsLeafFaces& lf, int matrixOrder,
+                                                int rhsOrder) {
+  // Fill the row into a scratch ONE-row overlay (gpFillRow writes ov.field(slot), so it needs a
+  // GhostOverlayRef; slot 0 of a private overlay gives the identical arithmetic).
+  GhostOverlay one;
+  one.cell.resize(1);
+  one.rescale.resize(1);
+  one.coupled.resize(1);
+  one.state.resize(6);
+  one.th.resize(6);
+  one.w_bc.resize(6);
+  one.w_n1.resize(6);
+  one.w_n2.resize(6);
+  one.wm_n1.resize(6);
+  one.wm_n2.resize(6);
+  detail::GhostOverlayRef ref{one};
+  if (!scheme::gpFillRow(ref, 0, i, lf.F, lf.Cq, matrixOrder, rhsOrder))
+    return nullptr;  // rejected row: nothing staged (the old code's resize(slot) rollback)
+
+  auto st = std::make_unique<GpsRowStage>();
+  st->cell = one.cell[0];
+  st->rescale = one.rescale[0];
+  st->coupled = one.coupled[0];
+  for (int k = 0; k < 6; ++k) {
+    st->state[k] = one.state[static_cast<std::size_t>(k)];
+    st->th[k] = one.th[static_cast<std::size_t>(k)];
+    st->w_bc[k] = one.w_bc[static_cast<std::size_t>(k)];
+    st->w_n1[k] = one.w_n1[static_cast<std::size_t>(k)];
+    st->w_n2[k] = one.w_n2[static_cast<std::size_t>(k)];
+    st->wm_n1[k] = one.wm_n1[static_cast<std::size_t>(k)];
+    st->wm_n2[k] = one.wm_n2[static_cast<std::size_t>(k)];
+  }
+  for (int a = 0; a < 3; ++a)  // Phase 3: per axis
+    st->invh[a] = 1.0 / pres.cellWidth(i, a);
+  return st;
+}
+
+/// Sample functionals for the 15 chain slots of row i (level Li) into its stage.
+template <unsigned Bits, class SdfFn>
+inline void gpsChainSlots(const GpsCloud<Bits>& cloud, SdfFn& sdf, Index i, unsigned Li,
+                          GpsRowStage& st) {
+  const AmrPoisson<3, Bits>& pres = cloud.pres;
+  const Vec<3>& c = cloud.geo.cen[static_cast<std::size_t>(i)];
+  for (int a = 0; a < 3; ++a)
+    for (int q = -2; q <= 2; ++q) {
+      const int sl = a * 5 + (q + 2);
+      const Index nBefore = static_cast<Index>(st.sIdx.size());
+      Vec<3> p = c;
+      p[a] += static_cast<double>(q) * pres.cellWidth(i, a);  // AM2: per-axis step
+      // Recover the covering leaf: floor the world position to fine units (a level-L cell
+      // center is lo + 0.5*2^L in fine units, so the floor lands inside the cell), then into
+      // the block-local probe frame.
+      long lcq[3];
+      cloud.fr.probeCoord(p, lcq);
+      const std::array<long, 3> lc{lcq[0], lcq[1], lcq[2]};
+      const Index j = pres.probeSlot(lc).first;
+      const bool fluidP = sdf(p) > 0.0;
+      st.sampFluid[sl] = fluidP ? 1 : 0;
+      // `pres.levelOf`, never `t.level`: D2 made `j` an EXTENDED slot, and a ghost index
+      // read out of the local level array — silently reporting a wrong level, which sent
+      // same-level covers down the least-squares branch instead of the identity one.
+      if (q == 0 || (j >= 0 && pres.levelOf(j) == Li)) {
+        // own cell or same-level cover: identity (the classic chain; bit-identical band).
+        if (j >= 0 && cloud.geo.fluidOf(j) == (fluidP ? 1 : 0)) {
+          st.sIdx.push_back(j);
+          st.sW.push_back(1.0);
+          ++st.nIdentity;
+        } else if (j >= 0) {
+          st.sIdx.push_back(j);  // marginal float disagreement: still the covering value
+          st.sW.push_back(1.0);
+          ++st.nIdentity;
+        }
+        st.sampCnt[sl] = static_cast<Index>(st.sIdx.size()) - nBefore;
+        continue;
+      }
+      if (!fluidP) {
+        // solid virtual position: empty functional (reads the masked 0).
+        ++st.nSolidSlot;
+        st.sampCnt[sl] = 0;
+        continue;
+      }
+      if (!cloud.slotCascade(i, j, p, st))
+        continue;  // discovery round
+      st.sampCnt[sl] = static_cast<Index>(st.sIdx.size()) - nBefore;
+    }
+}
+
+/// PASS 2 (serial, order-preserving): append the staged rows in LEAF order — the row order, the
+/// 15-slot order and the sampStart/sampIdx/sampW concatenation are exactly what the old single
+/// pass produced.
+inline void gpsAppendStages(GhostOverlaySampled& ov,
+                            const std::vector<std::unique_ptr<GpsRowStage>>& stages,
+                            const std::vector<uint8_t>& sfPer, const std::vector<uint8_t>& mfPer) {
+  const Index n = static_cast<Index>(stages.size());
+  std::vector<Index> sIdx;
+  std::vector<double> sW;
   for (Index i = 0; i < n; ++i) {
     ov.nSignForced += sfPer[static_cast<std::size_t>(i)];
     ov.nMixedFace += mfPer[static_cast<std::size_t>(i)];
-    const RowStage* st = stages[static_cast<std::size_t>(i)].get();
+    const GpsRowStage* st = stages[static_cast<std::size_t>(i)].get();
     if (!st)
       continue;
     ov.base.cell.push_back(st->cell);
@@ -830,6 +877,119 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
   }
   ov.sampIdx = std::move(sIdx);
   ov.sampW = std::move(sW);
+}
+
+}  // namespace detail
+
+/// Build the sampled overlay. Rows: fluid-centered leaves that are non-clean under the
+/// canonical/virtual classification (see header). Requires pres.init done; does NOT require
+/// openness built (the canonical rule is self-computed from the SDF).
+///
+/// DISTRIBUTED (rung D1). Two frames meet in this builder and they only coincide single-rank:
+/// geometry is evaluated at GLOBAL world points (so every rank samples the SDF at bit-identical
+/// coordinates — `AmrPoisson::setFrameShift`'s contract), while `probeSlot` takes BLOCK-LOCAL fine
+/// coords. `frameShift` is this block's global fine origin and `globalFine` the whole domain's
+/// fine extent; both default to the single-rank values (zero shift, the block's own extent), which
+/// makes every expression below reduce to what it was, bit for bit.
+///
+/// `discovery` (D3 setup-cost fix; prepareDistributed's fixpoint rounds ONLY, never the real
+/// build): probe-only mode. The control flow — every SDF evaluation, every gate, every probe —
+/// is IDENTICAL to a real build, so the miss set registered through the resolver seam is a
+/// superset of what the real build needs (the descent additionally splits pending regions), but
+/// the least-squares work whose results a discovery round discards is skipped: no candidate
+/// collection, no sort, no normal matrix, no solve, no second (degree-1) descent of the same box,
+/// no pass 2, no census print. If discovery ever under-probed, the real build would hit
+/// `LeafHalo::resolve: unknown coord after finalize()` — a throw, never silent corruption.
+///
+/// Stages (`detail::Gps*`): the frames and cloud bins (`GpsFrame`), leaf/ghost centers and fluid
+/// flags (`gpsLeafGeometry`), the LS cloud (`GpsCloud`); per fluid leaf in PASS 1 the canonical
+/// face samples (`gpsLeafFaces`), the classic row fields (`gpsStageRow`) and the 15 chain-slot
+/// functionals (`gpsChainSlots`); PASS 2 the in-order append (`gpsAppendStages`).
+template <unsigned Bits, class SdfFn>
+inline GhostOverlaySampled buildGhostOverlaySampled(
+    const BlockOctree<3, Bits>& t, const AmrPoisson<3, Bits>& pres, SdfFn&& sdf, int matrixOrder,
+    int rhsOrder, Vec<3> origin = Vec<3>{}, const std::array<long, 3>* globalFine = nullptr,
+    std::array<long, 3> frameShift = {}, bool discovery = false, double rhoFactor = 2.2,
+    long maxSamples = 0) {
+  GhostOverlaySampled ov;
+  const Index n = t.numLeaves();
+  // Phase 3 (`docs/amr_anisotropic.md` §5): the ROOT spacing per axis. `pres.h0()` already is
+  // it; recovering it from `cellWidth(0)` (as this line did) only ever worked because the cells
+  // were cubes.
+  const Vec<3> h0 = pres.h0();
+  const auto fe = pres.fineExt();
+  const std::array<long, 3> shiftG = frameShift;
+  const std::array<long, 3> gfine =
+      globalFine ? *globalFine
+                 : std::array<long, 3>{static_cast<long>(fe[0]), static_cast<long>(fe[1]),
+                                       static_cast<long>(fe[2])};
+  const detail::GpsFrame fr(origin, h0, shiftG, gfine);
+  const detail::GpsLeafGeometry geo = detail::gpsLeafGeometry(t, pres, sdf, fr);
+
+  // ---- M2a cloud-economy knobs (both default to the shipped behaviour exactly) -----------------
+  // A degree-2 least squares needs 12 points; the shipped radius gathers 95-162 (M1). The two
+  // arguments let the cloud-economy study vary the sampling without touching production defaults:
+  //   rhoFactor   radius factor, default 2.2  (rho = factor * max(h, H))
+  //   maxSamples  keep only the N nearest candidates, default 0 = no cap
+  // (AmrFlow::setGhostSampled(on, rho, maxSamples) / Python set_ghost_sampled(on, rho=,
+  // max_samples=); until 2026-09-10 these were the PECLET_CORE_GPS_RHO / _MAXN environment
+  // variables — QUALITY_PLAN D3 makes every result-changing knob an explicit argument.)
+  // The cap selects by (distance^2, then global Morton key) — a total order that is a pure
+  // function of geometry, so the kept SET is decomposition-independent like everything else here;
+  // the kept candidates are then emitted in the unchanged canonical (bin, Morton) order, so the
+  // accumulation discipline is untouched. Capping changes the WEIGHTS, which is exactly what the
+  // study measures — it is never on by default.
+  const double gpsRhoFactor = rhoFactor > 0.0 ? rhoFactor : 2.2;
+  const long gpsMaxN = maxSamples > 0 ? maxSamples : 0;
+  const detail::GpsCloud<Bits> cloud{pres, geo, fr, gpsRhoFactor, gpsMaxN, discovery};
+
+  ov.rowOf.assign(static_cast<std::size_t>(n), -1);
+  ov.sampStart.assign(1, 0);
+
+  // ---- Rung 4 (setup-parallel plan, D2's third pattern): the single sequential-append pass is
+  // split in two. PASS 1 (below, host-parallel) does ALL the geometry per leaf and stages an
+  // accepted row into that leaf's OWN heap-allocated RowStage — nothing is appended to `ov`, so
+  // there is no `slot = ov.base.n` cursor to serialize on. PASS 2 (serial, after) walks the
+  // leaves IN ORDER and appends the staged rows, which reproduces today's row order and CSR slot
+  // order EXACTLY: row order = leaf order, and within a row the 15 chain slots in (a, q) order
+  // with each slot's entries in the order GpsCloud::functional produced them. Nothing is classified
+  // twice — the plan permits it (row state is a pure function of geometry) but staging is
+  // cheaper.
+  //
+  // Only ~13% of leaves become rows, so stages are allocated per accepted row (a null pointer for
+  // every clean/solid leaf) rather than as a dense array.
+  //
+  // NOTE the cloud's candidate ORDER sets the order the LS normal-matrix sums are accumulated,
+  // i.e. the floating-point value of the weights; DD1's canonical (bin, Morton) sort above pins it
+  // independently of both the thread schedule and the decomposition.
+  std::vector<std::unique_ptr<detail::GpsRowStage>> stages(static_cast<std::size_t>(n));
+  // Per-leaf census slots for the two counters that are tallied over EVERY fluid leaf (clean rows
+  // included), summed in leaf order in pass 2 — integers, so the total is order-independent.
+  std::vector<uint8_t> sfPer(static_cast<std::size_t>(n), 0);
+  std::vector<uint8_t> mfPer(static_cast<std::size_t>(n), 0);
+
+  hostParFor(n, [&](Index i) {
+    if (!geo.fluid[static_cast<std::size_t>(i)])
+      return;
+    const detail::GpsLeafFaces lf = detail::gpsLeafFaces(pres, geo, sdf, i);
+    sfPer[static_cast<std::size_t>(i)] = lf.signForced;
+    mfPer[static_cast<std::size_t>(i)] = lf.mixedFace;
+    if (lf.clean())
+      return;
+    auto st = detail::gpsStageRow(pres, i, lf, matrixOrder, rhsOrder);
+    if (!st)
+      return;
+    detail::gpsChainSlots(cloud, sdf, i, t.level(i), *st);
+    stages[static_cast<std::size_t>(i)] = std::move(st);
+  });
+
+  if (discovery) {
+    // A discovery round consumes nothing staged: the misses are in the resolver, which is the
+    // whole point. Return the empty overlay without pass 2 or the census line.
+    return ov;
+  }
+
+  detail::gpsAppendStages(ov, stages, sfPer, mfPer);
   std::fprintf(stderr,
                "[peclet.amr] sampled ghost overlay: %lld rows | slots identity %ld, LS2 %ld, "
                "LS1 %ld, degraded %ld, solid %ld | csr %lld | sign-forced faces %ld, closed mixed "
