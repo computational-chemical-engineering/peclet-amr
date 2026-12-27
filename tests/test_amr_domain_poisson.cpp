@@ -159,6 +159,22 @@ void checkOperators(const char* name, const BO& t, const Vec<3>& h0, const Domai
     PECLET_AMR_CHECK_EQ(ap.singular(), std::all_of(H.bcDiag.begin(), H.bcDiag.end(),
                                                    [](double b) { return b == 0.0; }));
 
+    if (L == 0) {  // the quadratic coarse/fine flux: matrix-free against L plus the stencil delta
+      std::vector<double> lq;
+      ap.applyLaplacianQuad(x, lq);
+      const auto qs = down(dev.quadStart()), qc = down(dev.quadSlot());
+      const auto qw = down(dev.quadCoef());
+      double dq = 0.0;
+      for (std::size_t i = 0; i < hx.size(); ++i) {
+        double v = hx[i];
+        for (Index k = qs[i]; k < qs[i + 1]; ++k)
+          v += qw[static_cast<std::size_t>(k)] *
+               x[static_cast<std::size_t>(qc[static_cast<std::size_t>(k)])];
+        dq = std::max(dq, std::fabs(lq[i] - v));
+      }
+      matfree += dq > 1e-13 * scale;
+    }
+
     // Independent of faceType(): the leaf's own box decides which domain faces it touches.
     if (immersedWall)
       continue;
@@ -263,7 +279,7 @@ double solveError(const Problem& p, Index n, Mesh kind, bool quad) {
     setDev(mg.b(0), rhs);
     Kokkos::deep_copy(mg.x(0), 0.0);
     const double r = mg.solveQuad(/*outer=*/60);
-    PECLET_AMR_CHECK(p.singular || kind == Mesh::AtWalls || r < 1e-9 * std::sqrt(b2));
+    PECLET_AMR_CHECK(p.singular || r < 1e-9 * std::sqrt(b2));
     x = down(mg.x(0));
   } else {
     PCG<3, kBits> pcg;
@@ -336,12 +352,11 @@ void run() {
   PECLET_AMR_CHECK(order("mixed, interior patch, quadratic", mixed, Mesh::Interior, true) >= 1.9);
   order("closed, interior patch, standard", closed, Mesh::Interior, false);
   PECLET_AMR_CHECK(order("closed, interior patch, quadratic", closed, Mesh::Interior, true) >= 1.9);
-  // Report only: where the patch lies against a non-periodic face, the quadratic coarse/fine value
-  // still takes a tangential sample through the periodic wrap (see AmrPoisson::setDomainFaces).
+  // The patch lies against non-periodic faces: a coarse cell there has one tangential neighbour.
   order("mixed, patch at walls, standard", mixed, Mesh::AtWalls, false);
-  order("mixed, patch at walls, quadratic", mixed, Mesh::AtWalls, true);
+  PECLET_AMR_CHECK(order("mixed, patch at walls, quadratic", mixed, Mesh::AtWalls, true) >= 1.9);
   order("closed, patch at walls, standard", closed, Mesh::AtWalls, false);
-  order("closed, patch at walls, quadratic", closed, Mesh::AtWalls, true);
+  PECLET_AMR_CHECK(order("closed, patch at walls, quadratic", closed, Mesh::AtWalls, true) >= 1.9);
 
   std::printf("(4) MG-PCG at 64^3\n");
   for (const Mesh kind : {Mesh::Uniform, Mesh::AtWalls}) {

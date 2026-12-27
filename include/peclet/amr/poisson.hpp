@@ -117,9 +117,10 @@ class AmrPoisson {
 
   /// Covering slot + level of a block-local probe (longs, possibly outside the block).
   /// In-block: local find (the fast path, unchanged). Out-of-block: periodic block wrap when no
-  /// resolver is set (single-rank: block == domain), else the external resolver. A negative
-  /// slot (kPending/kNone during the distributed discovery fixpoint) carries level 0; callers
-  /// skip those entries — a finished distributed build never sees one.
+  /// resolver is set (single-rank: block == domain), else the external resolver. Without a resolver
+  /// there is no cell behind a non-periodic domain face, so a probe there returns slot −1. A
+  /// negative slot (that, or kPending/kNone during the distributed discovery fixpoint) carries
+  /// level 0; callers skip those entries.
   std::pair<Index, unsigned> probeSlot(const std::array<long, Dim>& p) const {
     bool in = true;
     for (int d = 0; d < Dim; ++d)
@@ -135,6 +136,8 @@ class AmrPoisson {
       }
       for (int d = 0; d < Dim; ++d) {
         const long e = static_cast<long>(fineExt_[d]);
+        if ((p[d] < 0 || p[d] >= e) && faces_.at(d, p[d] < 0 ? -1 : +1) != DomainFace::Periodic)
+          return {Index(-1), 0u};
         q[d] = static_cast<Coord>(((p[d] % e) + e) % e);
       }
     } else {
@@ -211,10 +214,6 @@ class AmrPoisson {
   /// Boundary condition per domain face (docs/amr_domain_bc.md §4.2). Periodic (the default) wraps
   /// the face. Neumann and Dirichlet faces have no neighbour cell, so `forEachFaceNeighbor` skips
   /// them; a Dirichlet face adds its homogeneous value at half a cell through `boundaryDiag`.
-  ///
-  /// CAVEAT: the quadratic C/F value (`coarseStar`) still takes its tangential samples through the
-  /// periodic wrap, so it is right only where the coarse/fine faces stay clear of the non-periodic
-  /// faces.
   /// @throws std::invalid_argument if one face of an axis is periodic and the other is not.
   void setDomainFaces(const DomainFaces& faces) {
     static_assert(Dim <= 3, "DomainFaces holds the faces of at most three axes");
@@ -416,7 +415,7 @@ class AmrPoisson {
   /// two-point flux makes the C/F flux 2nd-order; both sides of the face use the
   /// identical value, so the operator stays symmetric/conservative (refluxing is
   /// automatic). Falls back to the raw value on any tangential axis whose coarse
-  /// neighbours aren't both same-level.
+  /// neighbours aren't both same-level, or where the coarse cell touches a closed domain face.
   double coarseStar(const std::vector<double>& u, Index coarse, Index fine, int axis) const {
     const double uc = u[static_cast<std::size_t>(coarse)];
     const std::array<long, Dim> bc = loOf(coarse);  // ghost-safe (block-local longs)

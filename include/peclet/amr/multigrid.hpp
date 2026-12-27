@@ -567,7 +567,8 @@ class Multigrid {
 
   // coarseStar(coarse,fine,axis) − u[coarse] as a linear stencil over the coarse
   // cell + its tangential coarse neighbours, scaled, appended to `out`. Mirrors
-  // AmrPoisson::coarseStar exactly (same gating, same coefficients).
+  // AmrPoisson::coarseStar exactly (same gating, same coefficients); at a closed domain face
+  // periodicNeighbor finds no cell and the axis keeps the raw coarse value.
   static void addCoarseStarStencil(const Poisson& ap, const Octree& t,
                                    std::vector<std::pair<Index, double>>& out, Index coarse,
                                    Index fine, int axis, double scale, const Vec<Dim>& h0) {
