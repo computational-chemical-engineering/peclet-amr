@@ -344,13 +344,9 @@ refined mesh, which is the entire point of the package.
   steady Poiseuille ladder (B1, `amr_graded_convergence.md`) and the unsteady Taylor–Green one
   (B2, `amr_tg_graded.md`), whose (U)/(C)/(G) table and second-order rung are the page's spine.
   `docs/data/amr_tg_graded.json` is the raw data in the form the gallery's static pages want.
-- **E2 — boundary conditions.** `Flow` is **triply periodic, full stop** — the box is periodic and
-  the only driving is a uniform body force; `flow` carries no-slip walls, inflow/outflow, lid and
-  profile BCs plus per-position profiles. The workaround in the tree is to express a wall as an
-  immersed solid (the parity note's channel case does exactly that, and it is second-order there),
-  which covers no-slip but NOT inflow, outflow or a prescribed pressure drop. Any driven-flow or
-  open-domain application needs real BCs. Scope it before B1 if an application demands it, after
-  otherwise.
+- **E2 — boundary conditions** (`amr_domain_bc.md`). Wall, inflow (a moving lid included) and slip
+  faces work on **one rank** (`Flow.set_domain_bc`, WO1-WO3). **Open faces** (`outflow`, `pressure`;
+  WO4) and **several ranks** (WO5) do not yet, nor does a velocity profile on a face (WO6).
 
 ---
 

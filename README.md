@@ -111,8 +111,8 @@ API pages (`docs/Doxyfile`) are published to GitHub Pages by `.github/workflows/
 Under active development. The octree, the distributed octree with rebalancing, the collocated
 projection with the ghost / sampled cut bands, the quadratic C/F schemes, the seam reconstruction,
 the deep pressure multigrid and the distributed step are complete, tested and validated (above).
-Open, per the roadmap: a published validation page; physical boundary conditions (the box is
-triply periodic and driven by a body force — a wall is an immersed solid); at-scale multi-GPU runs;
+Open, per the roadmap: a published validation page; the rest of the domain boundary conditions (wall,
+inflow and slip faces work on one rank; open faces and several ranks do not yet); at-scale multi-GPU runs;
 the sibling-merge and repartition multigrid stages and a velocity multigrid below the root brick;
 the mild growth of the pressure iteration count with resolution (traced to the transfer pair); and
 the production `rho`/`N` for the sampled band's least-squares clouds, sub-face closures and pocket
