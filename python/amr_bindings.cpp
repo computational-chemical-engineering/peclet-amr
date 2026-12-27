@@ -489,6 +489,9 @@ class Flow : public Releasable {
 
   Index num_leaves() const { return n_; }
   void set_body_force(double fx, double fy, double fz) { flow_.setBodyForce(fx, fy, fz); }
+  void set_domain_bc(int face, amr::DomainBcType type, const std::array<double, 3>& velocity) {
+    flow_.setDomainBc(face, type, Vec<3>{velocity[0], velocity[1], velocity[2]});
+  }
   void set_advection(bool on) { flow_.setAdvection(on); }
   void set_ghost_projection(bool on, int matrix_order, int rhs_order) {
     flow_.setGhostProjection(on, matrix_order, rhs_order);
@@ -883,6 +886,7 @@ class FlowDiagnostics {
   void set_ghost_gradient(bool on) { f_.engine().setGhostGradient(on); }
   void set_aperture_order(int order) { f_.engine().setApertureOrder(order); }
   void set_uf_advection(bool on) { f_.engine().setUfAdvection(on); }
+  void set_wall_pressure(const std::string& rule) { f_.engine().setWallPressure(rule); }
   void set_seam_reconstruction(bool on) { f_.engine().setSeamReconstruction(on); }
 
  private:
@@ -1162,8 +1166,9 @@ NB_MODULE(_amr, m) {
       "boundary (no-slip on an SDF solid). step() = implicit viscous momentum predictor + "
       "Almgren-Bell-Colella rotational projection, whose pressure Poisson equation is solved by "
       "multigrid-preconditioned CG (the hierarchy continues below the octree's root brick; "
-      "`diagnostics.pressure_mg_levels`). The box is TRIPLY PERIODIC and the only driving is a "
-      "uniform body force (set_body_force); a wall is an immersed solid. Any consistent unit "
+      "`diagnostics.pressure_mg_levels`). The box is periodic unless set_domain_bc closes a face "
+      "with a wall, a prescribed velocity or a symmetry plane; the flow is driven by those "
+      "velocities and by a uniform body force (set_body_force). Any consistent unit "
       "system: density [mass/length^3], dynamic viscosity [mass/(length*time)], dt [time], "
       "lengths those of the Octree's extent. Iterate step() to a steady state or march in time; "
       "velocities and pressure are per-leaf (num_leaves,) arrays in Z-order slots.")
@@ -1196,15 +1201,33 @@ NB_MODULE(_amr, m) {
            "callback — the porous-media geometry. `centers` is (M,3), `radii` is (M,) or (1,), "
            "both in "
            "length units; "
-           "`periodic` uses the minimum-image convention over the octree's own box extent. "
+           "`periodic` uses the minimum-image convention over the octree's own box extent, on all "
+           "three axes: pass False when set_domain_bc closes one, or a sphere that sticks out "
+           "through a closed face comes back in at the opposite one. "
            "Prefer this to set_solid at bed scale: set_solid samples the SDF tens of times per "
            "leaf (operator build, overlay classification at virtual positions, the openness "
            "probe), so a Python callback dominates everything else — measured >1h43m of pure "
            "numpy on an 11.35M-leaf 180-sphere bed before the GPU ran a single kernel.")
       .def("set_body_force", &chk::setBodyForce<Flow>, nb::arg("fx"), nb::arg("fy"), nb::arg("fz"),
            "Set the body force per unit volume [force/length^3] driving the flow, e.g. a mean "
-           "pressure gradient -dp/dx along x. It is the only driving the periodic box has. "
+           "pressure gradient -dp/dx along x. It is the only driving a fully periodic box has. "
            "Default (0, 0, 0).")
+      .def(
+          "set_domain_bc", &chk::setDomainBc<Flow>, nb::arg("face"), nb::arg("type"),
+          nb::arg("velocity") = std::array<double, 3>{0.0, 0.0, 0.0}, nb::arg("pressure") = 0.0,
+          "Set the condition on one face of the domain box. `face` is one of '-x', '+x', '-y', "
+          "'+y', '-z', '+z'; `type` is 'periodic' (the default on every face), 'wall' (no slip), "
+          "'inflow' (prescribed `velocity` [length/time] at the face: an inlet, an outlet of known "
+          "velocity, or a lid with a tangential velocity) or 'slip' (symmetry plane: zero normal "
+          "velocity, zero normal derivative of the tangential components). 'outflow' and "
+          "'pressure', which will take `pressure` [force/length^2], are not available yet and "
+          "raise. A non-zero `velocity` on any other type than 'inflow', or a non-zero `pressure` "
+          "on these types, raises. Call before set_solid; afterwards the velocity of an 'inflow' "
+          "face may change (it takes effect at the next step), but changing a type raises. "
+          "set_solid raises if only one face of an axis is periodic, if fewer than two leaves "
+          "span a closed axis, or if the prescribed velocities do not balance to zero net volume "
+          "flux in every connected part of the fluid. Samples of the SDF outside a closed face "
+          "are taken at their mirror image. Not available on a DistributedOctree.")
       .def("set_advection", &Flow::set_advection, nb::arg("on"),
            "Enable/disable momentum advection (high-order scheme SOU by default; implicit FOU + "
            "deferred correction). ON by default since 2026-10-24; False => Stokes (no inertia), "
@@ -1433,7 +1456,8 @@ NB_MODULE(_amr, m) {
            "Octree.levels(); its centroid is the FINER leaf's face centre. Host-copied on every "
            "call -- a diagnostic, not a step-loop read-out. Under MPI a neighbour index >= "
            "num_leaves is a ghost slot of this rank's registry, whose world centre (like every "
-           "slot's) is row `slot` of 'cell_center', an (num_leaves + num_ghost_cells, 3) array. "
+           "slot's) is row `slot` of 'cell_center', an (num_leaves + num_ghost_cells, 3) array; "
+           "with closed domain faces (set_domain_bc) such a slot is the mirror image of a cell. "
            "The SEAM RECONSTRUCTION tables of docs/amr_cf_convective.md come with it: 'seam' (one "
            "descriptor id per face slot, -1 = a plain slot that takes the ordinary SOU/Koren "
            "line), the per-descriptor 'samp_i' / 'samp_j' (the tangential-sample record when i / "
@@ -1502,6 +1526,12 @@ NB_MODULE(_amr, m) {
            "before any projection has run. It is the ONE discretization difference between this "
            "solver and peclet.flow's SolverColocated on a uniform grid; turning it off makes the "
            "two agree to solver tolerance (docs/amr_flow_uniform_parity.md).")
+      .def("set_wall_pressure", &FlowDiagnostics::set_wall_pressure, nb::arg("rule"),
+           "How the momentum predictor obtains the pressure on a 'wall' or 'inflow' domain face "
+           "(Flow.set_domain_bc): 'linear' (default) extrapolates through the two cells next to "
+           "the face, second order; 'copy' takes the value of the cell at the face, peclet.flow's "
+           "rule, first order where dp/dn is not zero. 'linear' copies too where the inner cell is "
+           "solid or of another octree level. Takes effect at the next step.")
       .def("set_seam_reconstruction", &FlowDiagnostics::set_seam_reconstruction, nb::arg("on"),
            "ABLATION. Reconstruct the ADVECTED value with level-aware probes at every face whose "
            "upwind-side stencil crosses a 2:1 coarse/fine seam (default ON, "

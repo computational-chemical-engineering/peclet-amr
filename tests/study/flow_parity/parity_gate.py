@@ -47,6 +47,15 @@ GATES = [
 ]
 
 
+# Boxes with closed domain faces (docs/amr_domain_bc.md, gate G1), amr with flow's wall-pressure rule
+# ('copy'): max-norm differences, velocity against U = 1 and mean-free pressure against rho U^2.
+BOX_GATES = [
+    ("box_lid.json", 1e-9, 1e-8, "lid cavity, advection on"),
+    ("box_slip.json", 1e-9, 1e-8, "lid cavity with a slip side"),
+    ("box_plug.json", 1e-9, 1e-8, "plug flow in and out between walls, a box that is not square"),
+]
+
+
 def run(engine, case_path, out, pythonpath):
     env = dict(os.environ)
     env["PYTHONPATH"] = pythonpath + os.pathsep + env.get("PYTHONPATH", "")
@@ -91,6 +100,12 @@ def rel_diffs(a, b, mask):
     return float(vel), pres
 
 
+def max_diffs(a, b, mask):
+    """(velocity, pressure) maximum absolute differences over the shared fluid cells."""
+    d = {f: float(np.abs(np.subtract(*_masked(a, b, f, mask))).max()) for f in ("u", "v", "w", "p")}
+    return max(d["u"], d["v"], d["w"]), d["p"]
+
+
 def main():
     amr_pp = os.environ.get("PECLET_AMR_PYTHONPATH", "")
     flow_pp = os.environ.get("PECLET_AMR_FLOW_PYTHONPATH", "")
@@ -104,7 +119,8 @@ def main():
 
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
-        for case, vtol, ptol, what in GATES:
+        gates = [(*g, rel_diffs) for g in GATES] + [(*g, max_diffs) for g in BOX_GATES]
+        for case, vtol, ptol, what, diffs in gates:
             path = os.path.join(HERE, "cases", case)
             name = case[:-5]
             print(f"[{name}] {what}")
@@ -119,7 +135,7 @@ def main():
                     failures.append((name, f"{ax} grids differ"))
                     continue
             mask = (a["fluid"] > 0.5) & (b["fluid"] > 0.5)
-            vel, pres = rel_diffs(a, b, mask)
+            vel, pres = diffs(a, b, mask)
             bad = []
             if vel > vtol:
                 bad.append(f"velocity {vel:.3e} > {vtol:.0e}")
@@ -138,7 +154,7 @@ def main():
         for n, why in failures:
             print(f"  {n}: {why}")
         return 1
-    print(f"\nall {len(GATES)} uniform-grid parity gates passed")
+    print(f"\nall {len(gates)} uniform-grid parity gates passed")
     return 0
 
 

@@ -236,6 +236,12 @@ if(PECLET_AMR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/python/test_input_validation.py")
     set_tests_properties(python_input_validation PROPERTIES LABELS "python"
       ENVIRONMENT "${_py_env};OMP_NUM_THREADS=1")
+    # Flow.set_domain_bc: accepted strings and values, and what is refused (docs/amr_domain_bc.md).
+    add_test(NAME python_domain_bc
+             COMMAND "${Python_EXECUTABLE}" -m pytest -q -p no:cacheprovider
+                     "${CMAKE_CURRENT_SOURCE_DIR}/python/test_domain_bc.py")
+    set_tests_properties(python_domain_bc PROPERTIES LABELS "python"
+      ENVIRONMENT "${_py_env};OMP_NUM_THREADS=1")
     # The shipped type stub packaging/_amr.pyi lists every public name of the extension.
     add_test(NAME python_stub_sync
              COMMAND "${Python_EXECUTABLE}" -m pytest -q -p no:cacheprovider
@@ -274,6 +280,12 @@ if(PECLET_AMR_BUILD_TESTS)
              COMMAND "${Python_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/study/amr_tg_graded.py" --gate)
     set_tests_properties(python_amr_tg_graded PROPERTIES LABELS "python;bench" SKIP_RETURN_CODE 77
+      ENVIRONMENT "${_py_env}")
+    # Lid cavity at Re 100 against Ghia et al. (docs/amr_domain_bc.md, gate G2).
+    add_test(NAME python_amr_lid_cavity
+             COMMAND "${Python_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/study/amr_lid_cavity.py")
+    set_tests_properties(python_amr_lid_cavity PROPERTIES LABELS "python;bench"
       ENVIRONMENT "${_py_env}")
   endif()
 endif()

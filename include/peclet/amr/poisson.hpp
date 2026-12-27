@@ -66,6 +66,8 @@ class AmrPoisson {
     extResolve_ = nullptr;  // distributed seam re-installed by the owner after every init
     ghostLo_.clear();
     ghostLv_.clear();
+    ghostMirror_.clear();
+    closedFaces_ = 0;
     frameShift_ = {};
     for (int d = 0; d < Dim; ++d)
       fineExt_[d] = static_cast<Coord>(t.brick()[d] * (Index(1) << t.lmax()));
@@ -86,10 +88,31 @@ class AmrPoisson {
   /// the block) and covering-leaf level. buildOpenness then fills ghost α rows from the same
   /// world-coord openFn (evaluated in the GLOBAL frame, see setFrameShift, so the value matches
   /// the owner's bit-for-bit); levelOf / loOf / periodicNeighbor serve ghost slots transparently.
-  void setGhosts(std::vector<std::array<long, Dim>> lo, std::vector<unsigned> lv) {
+  ///
+  /// `mirror` (empty, or one entry per ghost) names the DOMAIN ghosts (docs/amr_domain_bc.md §4.1):
+  /// a ghost with `mirror.cell >= 0` is that cell's image behind `mirror.face`, and its α row is
+  /// the cell's with the two sides of the normal axis swapped.
+  void setGhosts(std::vector<std::array<long, Dim>> lo, std::vector<unsigned> lv,
+                 std::vector<DomainMirror> mirror = {}) {
     ghostLo_ = std::move(lo);
     ghostLv_ = std::move(lv);
+    ghostMirror_ = std::move(mirror);
+    closedFaces_ = 0;
+    for (const DomainMirror& m : ghostMirror_)
+      if (m.cell >= 0)
+        closedFaces_ |= 1u << m.face;
   }
+  /// The domain face behind which `slot` lies (0..5 = −x, +x, −y, +y, −z, +z); −1 for a leaf, for
+  /// another rank's leaf and for a negative slot.
+  int domainFaceOf(Index slot) const {
+    if (slot < numLeaves() || ghostMirror_.empty())
+      return -1;
+    const DomainMirror& m = ghostMirror_[static_cast<std::size_t>(slot - numLeaves())];
+    return m.cell >= 0 ? m.face : -1;
+  }
+  bool isDomainGhost(Index slot) const { return domainFaceOf(slot) >= 0; }
+  /// Whether the declared ghosts include one behind domain face `face` (0..5).
+  bool closedDomainFace(int face) const { return ((closedFaces_ >> face) & 1u) != 0; }
   Index numGhosts() const { return static_cast<Index>(ghostLv_.size()); }
   /// Distributed frame shift: this block's global fine origin. Every world-coordinate
   /// evaluation (openness face centroids) computes origin_ + (localCoord + shift)·h0 with
@@ -204,9 +227,18 @@ class AmrPoisson {
         lo[d] = static_cast<long>(b[0][d]);
       fillRow(i, lo, 1L << t_->level(i));
     });
-    for (Index g = 0; g < ng; ++g)  // ghost α rows (distributed builds; empty single-rank)
+    for (Index g = 0; g < ng; ++g) {  // ghost α rows
+      if (isDomainGhost(n + g)) {
+        const DomainMirror& m = ghostMirror_[static_cast<std::size_t>(g)];
+        for (int axis = 0; axis < Dim; ++axis)
+          for (int dir = -1; dir <= 1; dir += 2)
+            alpha_[static_cast<std::size_t>(n + g) * kFaces + faceIndex(axis, dir)] =
+                faceOpenness(m.cell, axis, axis == m.face / 2 ? -dir : dir);
+        continue;
+      }
       fillRow(n + g, ghostLo_[static_cast<std::size_t>(g)],
               1L << ghostLv_[static_cast<std::size_t>(g)]);
+    }
   }
 
   Index numLeaves() const { return t_->numLeaves(); }
@@ -666,6 +698,8 @@ class AmrPoisson {
   ExtResolver extResolve_;                      // distributed seam: out-of-block probe resolver
   std::vector<std::array<long, Dim>> ghostLo_;  // ghost slot → block-local lo (longs)
   std::vector<unsigned> ghostLv_;               // ghost slot → covering-leaf level
+  std::vector<DomainMirror> ghostMirror_;       // ghost slot → mirrored cell (domain ghosts only)
+  unsigned closedFaces_ = 0;                    // bit f: a domain ghost lies behind face f
   std::array<long, Dim> frameShift_{};          // block global fine origin (0 single-rank)
   std::vector<double> alpha_;  // per-(leaf+ghost) per-face openness (kFaces per row), or empty
   bool hasOpen_ = false;

@@ -146,8 +146,8 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     auto sampleTangential = [&](int dir) {
       Samp sm;
       const Index nb = ap.periodicNeighbor(coarse, tt, dir);
-      if (nb < 0)
-        return sm;
+      if (nb < 0 || ap.isDomainGhost(nb))
+        return sm;  // no cell on this side: a closed domain face (docs/amr_domain_bc.md §4.1)
       const unsigned Lnb = ap.levelOf(nb);
       if (Lnb == Lc) {
         if (!fluidOk(nb))

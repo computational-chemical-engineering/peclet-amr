@@ -95,6 +95,7 @@ class AmrCutCell {
     extResolve_ = nullptr;  // distributed seam re-installed by the owner after every init
     ghostLo_.clear();
     ghostLv_.clear();
+    ghostMirror_.clear();
     frameShift_ = {};
     for (int d = 0; d < 3; ++d)
       fineExt_[d] = static_cast<Coord>(t.brick()[d] * (Index(1) << t.lmax()));
@@ -109,9 +110,12 @@ class AmrCutCell {
   /// Ghost slots [n, n+nGhost): block-local lo (longs) + covering-leaf level. build() fills
   /// their sdfC/fluid metadata from the same world SdfFn (sampled at the ghost cell centre in
   /// the global frame — identical to the owner's sample).
-  void setGhosts(std::vector<std::array<long, 3>> lo, std::vector<unsigned> lv) {
+  /// A domain ghost (`mirror`, see AmrPoisson::setGhosts) copies the metadata of its mirror cell.
+  void setGhosts(std::vector<std::array<long, 3>> lo, std::vector<unsigned> lv,
+                 std::vector<DomainMirror> mirror = {}) {
     ghostLo_ = std::move(lo);
     ghostLv_ = std::move(lv);
+    ghostMirror_ = std::move(mirror);
   }
   Index numGhosts() const { return static_cast<Index>(ghostLv_.size()); }
   void setFrameShift(const std::array<long, 3>& s) { frameShift_ = s; }
@@ -176,7 +180,7 @@ class AmrCutCell {
     lap_.init(*t_, h0_);
     if (extResolve_) {  // distributed: forward the seam into the freshly-init'd lap_
       lap_.setResolver(extResolve_);
-      lap_.setGhosts(ghostLo_, ghostLv_);
+      lap_.setGhosts(ghostLo_, ghostLv_, ghostMirror_);
       lap_.setFrameShift(frameShift_);
     }
     idiag_ = idiag;
@@ -219,6 +223,13 @@ class AmrCutCell {
     // the GLOBAL frame — bit-identical to the owner's Pass-1 sample of that leaf, so the
     // ξ-classifications (and hence the CSR coefficients) agree across ranks exactly.
     for (Index g = 0; g < ng; ++g) {
+      if (const Index m =
+              ghostMirror_.empty() ? -1 : ghostMirror_[static_cast<std::size_t>(g)].cell;
+          m >= 0) {
+        sdfC_[static_cast<std::size_t>(n + g)] = sdfC_[static_cast<std::size_t>(m)];
+        fluid_[static_cast<std::size_t>(n + g)] = fluid_[static_cast<std::size_t>(m)];
+        continue;
+      }
       const auto& lo = ghostLo_[static_cast<std::size_t>(g)];
       const double s = static_cast<double>(1L << ghostLv_[static_cast<std::size_t>(g)]);
       Vec<3> c{};
@@ -766,6 +777,7 @@ class AmrCutCell {
   ExtResolver extResolve_;                    // distributed seam (forwarded into lap_ by build)
   std::vector<std::array<long, 3>> ghostLo_;  // ghost slot → block-local lo (longs)
   std::vector<unsigned> ghostLv_;             // ghost slot → covering-leaf level
+  std::vector<DomainMirror> ghostMirror_;     // ghost slot → mirrored cell (domain ghosts only)
   std::array<long, 3> frameShift_{};          // block global fine origin (0 single-rank)
   std::vector<double> sdfC_, kappa_, AC_, rscale_, inhom_, off_;
   std::vector<Index> nb_;

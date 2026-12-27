@@ -1,10 +1,20 @@
-// Boundary conditions on the faces of the domain box (docs/amr_domain_bc.md). This header holds
-// the per-face type of the scalar (pressure) operators; the domain ghost slots of §4.1 follow in a
-// later work order.
+// Boundary conditions on the faces of the domain box (docs/amr_domain_bc.md): the per-face type of
+// the scalar (pressure) operators, and the domain ghost slots through which the collocated flow
+// reads its walls, inflow and slip faces (§4.1, §4.2).
 #ifndef PECLET_AMR_DOMAIN_GHOSTS_HPP
 #define PECLET_AMR_DOMAIN_GHOSTS_HPP
 
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "peclet/amr/block_octree.hpp"
+#include "peclet/amr/common.hpp"
 #include "peclet/core/common/portable.hpp"
+#include "peclet/core/common/types.hpp"
 
 namespace peclet::amr {
 
@@ -44,6 +54,203 @@ struct DomainFaces {
         return true;
     return false;
   }
+};
+
+/// The condition of the flow at one domain face (docs/amr_domain_bc.md §4.2).
+enum class DomainBcType : unsigned char {
+  Periodic,
+  Wall,    ///< no slip: velocity 0 at the face plane
+  Inflow,  ///< prescribed velocity at the face plane (an inlet, or a moving lid)
+  Slip,    ///< normal velocity 0, tangential velocity with zero normal gradient
+};
+
+/// '-x', '+x', '-y', '+y', '-z' or '+z' for face index 0..5.
+inline std::string domainFaceName(int face) {
+  return std::string(face % 2 ? "+" : "-") + "xyz"[face / 2];
+}
+
+/// The type and the prescribed velocity of each domain face, in the order −x, +x, −y, +y, −z, +z.
+struct DomainConditions {
+  std::array<DomainBcType, 6> type{};  // all periodic
+  std::array<Vec<3>, 6> velocity{};    // used by Inflow only
+
+  bool allPeriodic() const {
+    for (const DomainBcType t : type)
+      if (t != DomainBcType::Periodic)
+        return false;
+    return true;
+  }
+  /// The faces of the pressure operator: zero flux at every closed face.
+  DomainFaces pressureFaces() const {
+    DomainFaces f;
+    for (int k = 0; k < 6; ++k)
+      f.type[k] = type[static_cast<std::size_t>(k)] == DomainBcType::Periodic ? DomainFace::Periodic
+                                                                              : DomainFace::Neumann;
+    return f;
+  }
+  /// @throws std::runtime_error if one face of an axis is periodic and the other is not.
+  void requirePairs() const {
+    for (int a = 0; a < 3; ++a) {
+      const bool lo = type[static_cast<std::size_t>(2 * a)] == DomainBcType::Periodic;
+      const bool hi = type[static_cast<std::size_t>(2 * a + 1)] == DomainBcType::Periodic;
+      if (lo != hi)
+        throw std::runtime_error("amr domain BC: face '" + domainFaceName(2 * a + (lo ? 0 : 1)) +
+                                 "' is periodic and face '" + domainFaceName(2 * a + (lo ? 1 : 0)) +
+                                 "' is not; a periodic axis needs both");
+    }
+  }
+};
+
+/// The cell a domain ghost slot mirrors, and the face behind which it lies. `cell` is −1 for a
+/// ghost slot that is another rank's leaf.
+struct DomainMirror {
+  Index cell = -1;
+  int face = -1;
+};
+
+/// Reflect a world point that lies outside the box on a closed axis back into it.
+struct DomainReflect {
+  std::array<bool, 3> closed{};
+  Vec<3> lo{}, hi{};
+
+  Vec<3> operator()(Vec<3> x) const {
+    for (int d = 0; d < 3; ++d) {
+      if (!closed[static_cast<std::size_t>(d)])
+        continue;
+      if (x[d] < lo[d])
+        x[d] = 2.0 * lo[d] - x[d];
+      else if (x[d] > hi[d])
+        x[d] = 2.0 * hi[d] - x[d];
+    }
+    return x;
+  }
+};
+
+/// The ghost slots behind the closed domain faces, numbered [n, n + size()) after the leaves
+/// (docs/amr_domain_bc.md §4.1; one rank: the ghosts of other ranks come between them in WO5).
+///
+/// Each leaf that touches a closed face has a LAYER-1 ghost, its own mirror image, and a LAYER-2
+/// ghost, the image of the leaf one step further inward, which the second-order upwind value reads
+/// through an inflow face. A slot has one key, (mirrored cell, face), so leaves share layer-2
+/// slots. A layer-1 ghost has the level of its cell: a closed domain face is never a coarse/fine
+/// face. There are no ghosts behind an edge or a corner of the box.
+template <unsigned Bits = 21u>
+class DomainGhosts {
+ public:
+  using Octree = BlockOctree<3, Bits>;
+  using Coord = typename Octree::Coord;
+
+  struct Slot {
+    DomainMirror mirror;
+    /// Layer 1: the leaf one step inward if it has the level of `mirror.cell`, else −1. Layer 2:
+    /// −1.
+    Index inner = -1;
+    int layer = 1;
+  };
+
+  /// Forget every slot (an all-periodic box).
+  void clear() {
+    t_ = nullptr;
+    slots_.clear();
+    slotOf_.clear();
+  }
+
+  /// Register the slots, in leaf order, then in face order −x, +x, −y, +y, −z, +z.
+  /// @throws std::runtime_error if a leaf spans the box along a closed axis.
+  void build(const Octree& t, const DomainConditions& bc) {
+    clear();
+    t_ = &t;
+    for (int d = 0; d < 3; ++d) {
+      closed_[static_cast<std::size_t>(d)] =
+          bc.type[static_cast<std::size_t>(2 * d)] != DomainBcType::Periodic;
+      ext_[static_cast<std::size_t>(d)] = static_cast<long>(t.brick()[d]) * (1L << t.lmax());
+    }
+    for (Index i = 0; i < t.numLeaves(); ++i) {
+      const auto b = t.bounds(i);
+      const long s = 1L << t.level(i);
+      for (int f = 0; f < 6; ++f) {
+        const int a = f / 2;
+        if (!closed_[static_cast<std::size_t>(a)])
+          continue;
+        const long lo = static_cast<long>(b[0][a]), E = ext_[static_cast<std::size_t>(a)];
+        if (f % 2 ? lo + s != E : lo != 0)
+          continue;
+        if (s == E)
+          throw std::runtime_error("amr domain BC: only one leaf between faces '" +
+                                   domainFaceName(2 * a) + "' and '" + domainFaceName(2 * a + 1) +
+                                   "'; a closed axis needs at least two");
+        std::array<Coord, 3> q = b[0];
+        q[static_cast<std::size_t>(a)] = static_cast<Coord>(f % 2 ? lo - 1 : lo + s);
+        const Index in = t.find(q);
+        add(Slot{{i, f}, t.level(in) == t.level(i) ? in : Index(-1), 1});
+        if (!slotOf_.count(key(in, f)))
+          add(Slot{{in, f}, -1, 2});
+      }
+    }
+  }
+
+  /// Whether some domain face is closed.
+  bool active() const { return t_ != nullptr; }
+  Index size() const { return static_cast<Index>(slots_.size()); }
+  const std::vector<Slot>& slots() const { return slots_; }
+
+  /// The slot that covers a fine-cell probe outside the box: a leaf after the wrap on a periodic
+  /// axis; the ghost with key (mirror leaf, face) behind one closed face; −1 behind two or three,
+  /// or where no ghost is registered. Thread-safe.
+  Index resolve(std::array<long, 3> p) const {
+    int face = -1;
+    for (int d = 0; d < 3; ++d) {
+      const long E = ext_[static_cast<std::size_t>(d)];
+      long& x = p[static_cast<std::size_t>(d)];
+      if (!closed_[static_cast<std::size_t>(d)]) {
+        x = ((x % E) + E) % E;
+      } else if (x < 0 || x >= E) {
+        if (face >= 0)
+          return -1;
+        face = 2 * d + (x < 0 ? 0 : 1);
+        x = x < 0 ? -1 - x : 2 * E - 1 - x;
+        if (x < 0 || x >= E)
+          return -1;
+      }
+    }
+    const Index m = t_->find(std::array<Coord, 3>{
+        static_cast<Coord>(p[0]), static_cast<Coord>(p[1]), static_cast<Coord>(p[2])});
+    if (face < 0 || m < 0)
+      return m;
+    const auto it = slotOf_.find(key(m, face));
+    return it == slotOf_.end() ? Index(-1) : it->second;
+  }
+
+  /// Level and mirrored lower corner of every slot, and what it mirrors, in slot order.
+  void metadata(std::vector<std::array<long, 3>>& lo, std::vector<unsigned>& level,
+                std::vector<DomainMirror>& mirror) const {
+    for (const Slot& g : slots_) {
+      const auto b = t_->bounds(g.mirror.cell);
+      const unsigned L = t_->level(g.mirror.cell);
+      std::array<long, 3> c{static_cast<long>(b[0][0]), static_cast<long>(b[0][1]),
+                            static_cast<long>(b[0][2])};
+      const auto a = static_cast<std::size_t>(g.mirror.face / 2);
+      c[a] = (g.mirror.face % 2 ? 2 * ext_[a] : 0L) - c[a] - (1L << L);
+      lo.push_back(c);
+      level.push_back(L);
+      mirror.push_back(g.mirror);
+    }
+  }
+
+ private:
+  static std::uint64_t key(Index m, int face) {
+    return static_cast<std::uint64_t>(m) * 6u + static_cast<std::uint64_t>(face);
+  }
+  void add(const Slot& s) {
+    slotOf_.emplace(key(s.mirror.cell, s.mirror.face), t_->numLeaves() + size());
+    slots_.push_back(s);
+  }
+
+  const Octree* t_ = nullptr;
+  std::array<bool, 3> closed_{};
+  std::array<long, 3> ext_{};
+  std::vector<Slot> slots_;
+  std::unordered_map<std::uint64_t, Index> slotOf_;
 };
 
 }  // namespace peclet::amr

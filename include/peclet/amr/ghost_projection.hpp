@@ -104,12 +104,15 @@ struct GhostOverlayRef {
 /// `bandViolation` set, flags it and skips the row instead — the DISTRIBUTED caller must make
 /// the fallback decision COLLECTIVELY (Allreduce the flag; one rank falling back alone
 /// deadlocks the MG collectives). Unresolved (negative) chain entries count as violations —
-/// they only occur during the discovery fixpoint, whose overlay is discarded.
+/// they only occur during the discovery fixpoint, whose overlay is discarded. A reach that ends in
+/// a domain ghost is a violation too: there is no closure at a domain face (docs/amr_domain_bc.md
+/// §4.6). `domainFace` receives the first such face (0..5); it is left alone when there is none.
 template <unsigned Bits>
 inline GhostOverlay buildGhostOverlay(const BlockOctree<3, Bits>& t,
                                       const AmrPoisson<3, Bits>& pres,
                                       const std::vector<double>& sdfC, int matrixOrder,
-                                      int rhsOrder, bool* bandViolation = nullptr) {
+                                      int rhsOrder, bool* bandViolation = nullptr,
+                                      int* domainFace = nullptr) {
   GhostOverlay ov;
   const Index n = t.numLeaves();
   auto sf = [&](Index j) {
@@ -138,14 +141,19 @@ inline GhostOverlay buildGhostOverlay(const BlockOctree<3, Bits>& t,
       chain[a][4] = chain[a][3] >= 0 ? pres.periodicNeighbor(chain[a][3], a, +1) : chain[a][3];
       chain[a][0] = chain[a][1] >= 0 ? pres.periodicNeighbor(chain[a][1], a, -1) : chain[a][1];
       for (int q = 0; q < 5; ++q)
-        if (chain[a][q] < 0 || pres.levelOf(chain[a][q]) != Li)
+        if (chain[a][q] < 0 || pres.levelOf(chain[a][q]) != Li) {
           bad = true;
+        } else if (const int f = pres.domainFaceOf(chain[a][q]); f >= 0) {
+          bad = true;
+          if (domainFace && *domainFace < 0)
+            *domainFace = f;
+        }
     }
     if (bad) {
       if (!bandViolation)
         throw std::runtime_error(
             "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "
-            "boundary — the cut band is too thin; widen the refineToSdf band margin");
+            "boundary or a domain face — widen the refineToSdf band margin");
       *bandViolation = true;
       continue;
     }
@@ -250,7 +258,7 @@ inline std::vector<char> findPocketCells(const BlockOctree<3, Bits>& t,
       stack.pop_back();
       ++compSize[static_cast<std::size_t>(id)];
       pres.forEachFaceNeighbor(i, [&](Index j, Real, int, double alpha) {
-        if (alpha > 0.5 && fluid(j) && comp[static_cast<std::size_t>(j)] < 0) {
+        if (alpha > 0.5 && j < n && fluid(j) && comp[static_cast<std::size_t>(j)] < 0) {
           comp[static_cast<std::size_t>(j)] = id;
           stack.push_back(j);
         }

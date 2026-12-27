@@ -197,8 +197,10 @@ struct SeamReconBuilder {
       else if (Lu < Li)
         ruI = layer(i, a, -d);
     }
+    // (Upstream of a domain ghost there is no seam record: the raw upstream value is used,
+    // docs/amr_domain_bc.md §4.1.)
     const Index uJ = ap.periodicNeighbor(j, a, d);
-    if (uJ >= 0) {
+    if (uJ >= 0 && !ap.isDomainGhost(uJ)) {
       const unsigned Lu = ap.levelOf(uJ);
       if (Lu > Lj)
         ruJ = sample(uJ, j, a);

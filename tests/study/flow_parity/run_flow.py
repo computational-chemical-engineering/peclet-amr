@@ -2,7 +2,7 @@
 """Run one parity case on peclet.flow's collocated solver and dump the state to .npz.
 
 Usage: run_flow.py <case.json> <out.npz>
-Grids are (N, N, nz), spacing 1, origin 0 -- identical to the peclet.amr lmax=0 octree.
+Grids are (N, Ny, nz) with Ny = N unless the case sets it, spacing 1, origin 0 -- identical to the peclet.amr lmax=0 octree.
 """
 import json
 import sys
@@ -30,7 +30,8 @@ def main():
     cfg = json.load(open(sys.argv[1]))
     out = sys.argv[2]
     N, nz = cfg["N"], cfg["nz"]
-    s = flow.SolverColocated(N, N, nz)
+    Ny = cfg.get("Ny", N)
+    s = flow.SolverColocated(N, Ny, nz)
     s.set_rho(cfg["rho"])
     s.set_mu(cfg["mu"])
     s.set_dt(cfg["dt"])
@@ -44,6 +45,8 @@ def main():
         # keeps meaning a comparison.
         if "uf_advection" in cfg:
             s.diagnostics.set_uf_advection(cfg["uf_advection"])
+    for face, bc in cfg.get("domain_bc", {}).items():
+        s.set_domain_bc(face, **bc)
     s.set_collocated_scheme(cfg["scheme"])
     if "rot_pressure" in cfg:
         s.diagnostics.set_rotational_pressure(cfg["rot_pressure"])
@@ -56,7 +59,7 @@ def main():
     cx, cy, cz = centers
     X, Y, Z = np.meshgrid(cx, cy, cz, indexing="ij")
     if cfg["solid"] == "none":
-        sdf = np.full((N, N, nz), 1e3)
+        sdf = np.full((N, Ny, nz), 1e3)
     elif cfg["solid"] == "channel":
         lo, hi = cfg["wall_lo"], cfg["wall_hi"]
         sdf = np.minimum(Y - lo, hi - Y)

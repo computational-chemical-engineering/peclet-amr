@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,7 @@
 #include "peclet/amr/distributed_adapt.hpp"    // transferGradients (distributed finishAdapt)
 #include "peclet/amr/distributed_flow_mg.hpp"  // distributed pressure MG (initMpi mode)
 #include "peclet/amr/distributed_octree.hpp"
+#include "peclet/amr/domain_fill.hpp"        // closed domain faces: ghost fills and folds
 #include "peclet/amr/face_geom.hpp"          // FaceGeom (shared with the device assembler)
 #include "peclet/amr/facegeom_assembly.hpp"  // assembleFaceGeom (D4/D6)
 #include "peclet/amr/ghost_projection.hpp"   // directional ghost overlay (setGhostProjection)
@@ -548,6 +550,31 @@ class AmrFlow {
   void setViscosity(double mu) { mu_ = mu; }
   void setDt(double dt) { dt_ = dt; }
   void setBodyForce(double fx, double fy, double fz) { f_ = {fx, fy, fz}; }
+
+  // ---- conditions on the domain faces (docs/amr_domain_bc.md) ----------------------------------
+  /// Condition of domain face `face` (0..5 = −x, +x, −y, +y, −z, +z); `velocity` is used by Inflow
+  /// only. The type is folded into the operators: set it before `setSolid`. The velocity of a face
+  /// of unchanged type may change at any time and takes effect at the next step.
+  /// @throws std::runtime_error if it would change a type after `setSolid`.
+  void setDomainBc(int face, DomainBcType type, const Vec<3>& velocity = Vec<3>{}) {
+    const auto f = static_cast<std::size_t>(face);
+    if (ready_ && bc_.type[f] != type)
+      throw std::runtime_error("amr domain BC: face '" + domainFaceName(face) +
+                               "' cannot change its type after set_solid; only its velocity can");
+    bc_.type[f] = type;
+    bc_.velocity[f] = velocity;
+    bcStale_ = true;
+  }
+  /// Pressure at a wall or inflow face in the predictor's −∇pⁿ: "linear" (the default) extrapolates
+  /// p through the two cells next to the face, "copy" takes the cell's own value (`peclet.flow`'s
+  /// rule, first order where ∂p/∂n ≠ 0). The increment φ is copied under both. Takes effect at the
+  /// next step.
+  /// @throws std::runtime_error on any other string.
+  void setWallPressure(const std::string& rule) {
+    if (rule != "linear" && rule != "copy")
+      throw std::runtime_error("amr::AmrFlow::setWallPressure: expected 'linear' or 'copy'");
+    wallPressureLinear_ = rule == "linear";
+  }
   /// Use MG-preconditioned CG for the pressure solve (default) vs plain V-cycles.
   void setPressurePCG(bool on) { presPCG_ = on; }
   /// Directional ghost cell-gradient for the −∇pⁿ predictor and the projection's cell
@@ -729,8 +756,34 @@ class AmrFlow {
 
   /// Build the cut-cell operators (host) + upload all device structures. Requires the
   /// density / viscosity / dt to be set first (the momentum operator carries ρ/dt and μ).
+  ///
+  /// With a closed domain face (`setDomainBc`) the solid is mirrored at it: every sample outside
+  /// the box is taken at the reflected point, so `sdfFn` is never evaluated there.
   template <class SdfFn>
   void setSolid(SdfFn&& sdfFn) {
+    if (bc_.allPeriodic()) {
+      buildSolver(sdfFn);
+      return;
+    }
+    requireDomainSupport();
+    DomainReflect reflect;
+    for (int d = 0; d < 3; ++d) {
+      reflect.closed[static_cast<std::size_t>(d)] =
+          bc_.type[static_cast<std::size_t>(2 * d)] != DomainBcType::Periodic;
+      reflect.lo[d] = origin_[d];
+      reflect.hi[d] =
+          origin_[d] + static_cast<double>(t_->brick()[d] * (Index(1) << t_->lmax())) * h0_[d];
+    }
+    const std::function<double(const Vec<3>&)> mirrored = [&sdfFn, reflect](const Vec<3>& x) {
+      return static_cast<double>(sdfFn(reflect(x)));
+    };
+    buildSolver(mirrored);
+  }
+
+ private:
+  /// setSolid on an SDF that may be sampled anywhere.
+  template <class SdfFn>
+  void buildSolver(SdfFn& sdfFn) {
     const Index n = t_->numLeaves();
     SetupProfiler prof(n);
     buildHostOperators(sdfFn, prof);
@@ -747,9 +800,9 @@ class AmrFlow {
     // octree view backs both assemblers.
     // DISTRIBUTED: assemble on the HOST through the resolver seam instead (the device walkers
     // cannot resolve cross-block probes) and upload — same parity-locked builders, ghost
-    // columns included.
+    // columns included. The same holds for the ghosts of closed domain faces.
     BlockOctreeView<3, Bits> ov;
-    if (!dist_)
+    if (!extended())
       ov.upload(*t_);
     assembleMomentumOperator(n, ov, prof);
     buildVelocityMG(n);
@@ -761,6 +814,8 @@ class AmrFlow {
       uploadGhostOverlays(sdfFn, n, hov, hovS);
     allocateStepState(n);
     n_ = n;
+    if (domain_.active())
+      buildDomainState();
     ready_ = true;
     builtRho_ = rho_;
     builtMu_ = mu_;
@@ -768,7 +823,68 @@ class AmrFlow {
     prof.phase("overlays upload + state alloc");
   }
 
- private:
+  // ---- closed domain faces ---------------------------------------------------------------------
+  /// Whether cell fields carry slots beyond the leaves (other ranks' cells, or domain ghosts).
+  bool extended() const { return dist_ || domain_.active(); }
+
+  /// The first closed face, for messages.
+  std::string firstClosedFace() const {
+    int f = 0;
+    while (bc_.type[static_cast<std::size_t>(f)] == DomainBcType::Periodic)
+      ++f;
+    return "'" + domainFaceName(f) + "'";
+  }
+
+  /// Refuse what closed faces do not support (docs/amr_domain_bc.md §4.9), before anything is
+  /// built.
+  void requireDomainSupport() const {
+    bc_.requirePairs();
+    if (dist_)
+      throw std::runtime_error("amr domain BC: face " + firstClosedFace() +
+                               " is not periodic; a Flow on a DistributedOctree is periodic only");
+    if (momMGon_ && useStaircaseMG_)
+      throw std::runtime_error(
+          "amr domain BC: face " + firstClosedFace() +
+          " is not periodic; the staircase velocity multigrid is periodic only");
+  }
+
+  /// Register the domain ghosts and point both geometry builders at them. The operators see a
+  /// closed face as an ordinary face towards a ghost slot; only the pressure multigrid, which has
+  /// no ghosts, gets the face types (`DomainConditions::pressureFaces`).
+  void installDomainGhosts() {
+    domain_.build(*t_, bc_);
+    std::vector<std::array<long, 3>> lo;
+    std::vector<unsigned> lv;
+    std::vector<DomainMirror> mirror;
+    domain_.metadata(lo, lv, mirror);
+    auto resolve = [g = &domain_](const std::array<long, 3>& p) { return g->resolve(p); };
+    mom_.setResolver(resolve);
+    mom_.setGhosts(lo, lv, mirror);
+    pres_.setResolver(resolve);
+    pres_.setGhosts(std::move(lo), std::move(lv), std::move(mirror));
+  }
+
+  /// The fills, folds and flux balance of the closed faces, once every operator is built.
+  void buildDomainState() {
+    fill_ = buildDomainFill(domain_, bc_, t_->numLeaves(), [&](Index i) {
+      return mom_.isFluid(i) && !(!gpPocket_.empty() && gpPocket_[static_cast<std::size_t>(i)]);
+    });
+    fold_ = buildDomainFold(momGhostCols_, geom_, t_->numLeaves());
+    momGhostCols_ = {};
+    inflow_.build(pres_, bc_, [&](Index i) { return mom_.isFluid(i); });
+    inflow_.requireBalance(bc_);
+    bcStale_ = false;
+  }
+
+  /// Take over prescribed velocities changed since the last step.
+  void refreshDomainValues() {
+    if (!bcStale_ || !domain_.active())
+      return;
+    inflow_.requireBalance(bc_);
+    uploadDomainVelocity(fill_, domain_, bc_);
+    bcStale_ = false;
+  }
+
   // ---- setSolid phases (in call order) ---------------------------------------------------------
   // Phase profiler (PECLET_AMR_PROFILE_SETUP=1): setSolid is the whole setup cost at bed
   // scale (measured 127 us/leaf single-threaded, [[performance-sota-yardstick]]) — the
@@ -829,7 +945,14 @@ class AmrFlow {
     } else {
       nExt_ = n;
       allred_ = {};
-      momSolver_.setDistributed({}, {}, 0);
+      domain_.clear();
+      if (!bc_.allPeriodic()) {
+        installDomainGhosts();
+        nExt_ = n + domain_.size();
+      }
+      // The momentum matvec addresses the domain ghosts (their folded coefficients are 0), so the
+      // Krylov vectors need the slots; nothing refreshes them.
+      momSolver_.setDistributed({}, {}, domain_.active() ? nExt_ : 0);
       pcg_.setDistributed({}, {}, 0);
       mom_.build(sdfFn, /*idiag=*/rho_ / dt_, /*beta=*/betaPerAxis());
     }
@@ -844,11 +967,18 @@ class AmrFlow {
       const auto gfine = globalFineExtent();
       hovS = buildGhostOverlaySampled(*t_, pres_, sdfFn, gpMatrixOrder_, gpRhsOrder_, origin_,
                                       &gfine, shiftD_, /*discovery=*/false, gpsRho_, gpsMaxN_);
+      if (hovS.domainFace >= 0)
+        throw std::runtime_error(
+            "amr ghost projection: the mixed-level cut band reaches domain face '" +
+            domainFaceName(hovS.domainFace) +
+            "'; keep the solid clear of it or use set_ghost_projection(False)");
       prof.phase("buildGhostOverlaySampled");
     } else if (ghostProj_) {  // probe the band margin; explicit request throws on violation, AUTO
                               // falls
       bool viol = false;
-      hov = buildGhostOverlay(*t_, pres_, mom_.sdfCRaw(), gpMatrixOrder_, gpRhsOrder_, &viol);
+      int face = -1;  // a domain face within the closure reach
+      hov =
+          buildGhostOverlay(*t_, pres_, mom_.sdfCRaw(), gpMatrixOrder_, gpRhsOrder_, &viol, &face);
       if (dist_) {
         // COLLECTIVE band-margin decision: the flag is agreed across ranks before anyone
         // commits (one rank throwing/falling back alone would deadlock the MG collectives).
@@ -857,15 +987,23 @@ class AmrFlow {
         viol = gv != 0;
       }
       if (viol) {
+        if (ghostProjReq_ == 1 && face >= 0)
+          throw std::runtime_error(
+              "amr ghost projection: the ±2 closure reach of a cut cell ends behind domain face '" +
+              domainFaceName(face) +
+              "'; keep the solid clear of it or use set_ghost_projection(False)");
         if (ghostProjReq_ == 1)
           throw std::runtime_error(
               "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "
               "boundary — widen the refineToSdf band margin");
         ghostProj_ = false;  // AUTO: fall back to the aperture projection
+        const std::string why = face >= 0 ? "a cut cell is within two cells of domain face '" +
+                                                domainFaceName(face) + "'"
+                                          : "the finest band is too thin for the ghost overlay";
         fprintf(stderr,
-                "peclet::core AmrFlow: AUTO scheme fell back to the aperture projection (the "
-                "finest band is too thin for the ghost overlay). Select explicitly with "
-                "setGhostProjection to silence this notice.\n");
+                "peclet::core AmrFlow: AUTO scheme fell back to the aperture projection (%s). "
+                "Select explicitly with setGhostProjection to silence this notice.\n",
+                why.c_str());
       }
     }
   }
@@ -891,7 +1029,7 @@ class AmrFlow {
         if (dist_)
           presMGD_.build(*dist_, h0_, binFn, &dhalo_, /*liftRoot=*/true, presBottomExtent_);
         else
-          presMG_.build(*t_, h0_, binFn, /*periodic=*/true, /*immersedWall=*/false,
+          presMG_.build(*t_, h0_, binFn, bc_.pressureFaces(), /*immersedWall=*/false,
                         /*liftRoot=*/true, presBottomExtent_);
         prof.phase("presMG.build");
       } else {
@@ -900,7 +1038,7 @@ class AmrFlow {
         if (dist_)
           presMGD_.build(*dist_, h0_, binFn, &dhalo_, /*liftRoot=*/true, presBottomExtent_);
         else
-          presMG_.build(*t_, h0_, binFn, /*periodic=*/true, /*immersedWall=*/false,
+          presMG_.build(*t_, h0_, binFn, bc_.pressureFaces(), /*immersedWall=*/false,
                         /*liftRoot=*/true, presBottomExtent_);
       }
       ghostGrad_ = true;  // the directional gradient is part of the scheme
@@ -918,7 +1056,7 @@ class AmrFlow {
       if (dist_)
         presMGD_.build(*dist_, h0_, openFn, &dhalo_, /*liftRoot=*/true, presBottomExtent_);
       else
-        presMG_.build(*t_, h0_, openFn, /*periodic=*/true, /*immersedWall=*/false,
+        presMG_.build(*t_, h0_, openFn, bc_.pressureFaces(), /*immersedWall=*/false,
                       /*liftRoot=*/true, presBottomExtent_);
     }
     // What solves the coarsest level (docs/amr_mg_depth.md §6.6): `auto` engages the agglomerated
@@ -927,7 +1065,7 @@ class AmrFlow {
       presMGD_.setBottom(presBottom_);
     else
       presMG_.setBottom(presBottom_);
-    // Singular periodic pressure: per-level nullspace projection.
+    // Singular pressure (every domain face periodic or closed): per-level nullspace projection.
     if (dist_) {
       presMGD_.setRemoveMean(true);
       pcg_.setDistributed([this](View<double> v) { presMGD_.sync(0, v); }, allred_,
@@ -938,10 +1076,19 @@ class AmrFlow {
     prof.phase("nullspace setup");
   }
 
-  /// The static cut-cell momentum operator: device-assembled, or host-assembled when distributed.
+  /// The static cut-cell momentum operator: device-assembled, or host-assembled when the cells have
+  /// ghost slots. The columns of domain ghosts are folded away; the diagonal is then per component.
   void assembleMomentumOperator(Index n, const BlockOctreeView<3, Bits>& ov, SetupProfiler& prof) {
-    if (dist_) {
+    if (extended()) {
       auto A = mom_.assembleOperator();
+      if (domain_.active()) {
+        auto folded = foldDomainMomentum<Bits>(A, domain_, bc_, t_->numLeaves());
+        A = std::move(folded.A);
+        momDiagHost_ = std::move(folded.diag);
+        momGhostCols_ = std::move(folded.ghostCols);
+        for (std::size_t c = 0; c < 3; ++c)
+          momDiag_[c] = toDevice(momDiagHost_[c], "mo_diag_c");
+      }
       momOp_ = MomentumOp{};
       momOp_.n = n;
       momOp_.diag = toDevice(A.diag, "mo_diag");
@@ -956,6 +1103,7 @@ class AmrFlow {
 
   /// The momentum preconditioner hierarchy (Galerkin MomentumMG or the staircase VelocityMG).
   void buildVelocityMG(Index n) {
+    momMGof_ = {0, 0, 0};
     // Velocity multigrid (momentum preconditioner): the Galerkin hierarchy A_c = R·A·P built
     // directly from the exact assembled momentum CSR. Consistent with the fine cut-cell
     // operator by construction (inherits the ξ-overlay + D_rescale row scaling; a coarse cell
@@ -986,8 +1134,8 @@ class AmrFlow {
           }
         lstart.push_back(static_cast<Index>(lnbr.size()));
       }
-      momMG_.build(*t_, A.diag, lstart, lnbr, lcoef);
-      momMG_.setGaussSeidel(momGS_);
+      momMG_[0].build(*t_, A.diag, lstart, lnbr, lcoef);
+      momMG_[0].setGaussSeidel(momGS_);
     } else if (momMGon_ && !dist_) {
       if (useStaircaseMG_) {
         std::vector<double> kap(static_cast<std::size_t>(n));
@@ -999,12 +1147,25 @@ class AmrFlow {
         }
         velMG_.build(*t_, h0_, rho_ / dt_, mu_, momOp_, kap, fl, cu, mgMinCoarse_);
         velMG_.setGaussSeidel(momGS_);
+      } else if (domain_.active()) {
+        // One hierarchy per distinct diagonal: a slip face holds one component and not the others.
+        const auto A = foldDomainMomentum<Bits>(mom_.assembleOperator(), domain_, bc_, n).A;
+        for (std::size_t c = 0; c < 3; ++c) {
+          std::size_t same = 0;
+          while (same < c && momDiagHost_[same] != momDiagHost_[c])
+            ++same;
+          momMGof_[c] = same;
+          if (same < c)
+            continue;
+          momMG_[c].build(*t_, momDiagHost_[c], A.start, A.nbr, A.coef);
+          momMG_[c].setGaussSeidel(momGS_);
+        }
       } else {
         // The Galerkin RAP hierarchy is a host triple-product over the fine CSR, so it needs the
         // operator on the host; assemble it there for the MG build only (bit-identical to momOp_).
         auto A = mom_.assembleOperator();
-        momMG_.build(*t_, A.diag, A.start, A.nbr, A.coef);
-        momMG_.setGaussSeidel(momGS_);
+        momMG_[0].build(*t_, A.diag, A.start, A.nbr, A.coef);
+        momMG_[0].setGaussSeidel(momGS_);
       }
     }
   }
@@ -1014,7 +1175,7 @@ class AmrFlow {
     std::vector<char> fluidVec(static_cast<std::size_t>(n));
     for (Index i = 0; i < n; ++i)
       fluidVec[static_cast<std::size_t>(i)] = mom_.isFluid(i) ? 1 : 0;
-    if (dist_) {
+    if (extended()) {
       // Host walker through the resolver seam (nbr/upup may be ghost slots), then EXTEND the
       // fluid flags over the ghost tail — the advection kernels read fl(j)/fl(upup) at ghost
       // slots (mom_.fluidRaw() carries the ghost metadata filled from the world SdfFn).
@@ -1059,6 +1220,9 @@ class AmrFlow {
       for (Index s = n; s < nExt_; ++s)
         cfRegular[static_cast<std::size_t>(s)] = (rh[static_cast<std::size_t>(s)] > 0.5) ? 1 : 0;
     }
+    for (Index g = 0; g < domain_.size(); ++g)  // a domain ghost has the flag of its mirror cell
+      cfRegular[static_cast<std::size_t>(n + g)] = cfRegular[static_cast<std::size_t>(
+          domain_.slots()[static_cast<std::size_t>(g)].mirror.cell)];
     // Programming-error guard (§6.4): a builder that asks for a slot the flag was never filled for
     // is a bug in the discovery, not a configuration the solver should tolerate silently.
     auto regularOk = [&](Index s) {
@@ -1178,8 +1342,10 @@ class AmrFlow {
       gpsMomDelta_ = CfCsrDev{};
       gcS_ = GhostGradCsrDev{};
     }
-    // Krylov scratch carries the ghost tail (matvec inputs) in distributed mode.
-    auto mk = [&](const char* l) { return View<double>(l, static_cast<std::size_t>(nExt_)); };
+    // Krylov scratch carries the ghost tail (matvec inputs) in distributed mode. (No overlay row
+    // reads a domain ghost, so those need none.)
+    const Index ns = dist_ ? nExt_ : n;
+    auto mk = [&](const char* l) { return View<double>(l, static_cast<std::size_t>(ns)); };
     gpr_ = mk("gp_r");
     gprh_ = mk("gp_rhat");
     gpp_ = mk("gp_p");
@@ -1195,7 +1361,8 @@ class AmrFlow {
     // Device state. Fields whose ghost entries are READ through the CSRs / overlays (u, p, φ)
     // — plus div (its View is deep_copied into the nExt-sized distributed MG rhs) and the u
     // snapshots (full-extent deep_copies of u) — carry the ghost tail [n, nExt); nExt == n
-    // single-rank, so those allocations are unchanged there.
+    // single-rank, so those allocations are unchanged there. Domain ghosts are such a tail too, but
+    // div has no value there and keeps the leaf size of the single-rank multigrid.
     for (int c = 0; c < 3; ++c) {
       u_[c] = View<double>("df_u", static_cast<std::size_t>(nExt_));
       gx_[c] = View<double>("df_g", static_cast<std::size_t>(n));
@@ -1203,7 +1370,7 @@ class AmrFlow {
     }
     p_ = View<double>("df_p", static_cast<std::size_t>(nExt_));
     phi_ = View<double>("df_phi", static_cast<std::size_t>(nExt_));
-    div_ = View<double>("df_div", static_cast<std::size_t>(nExt_));
+    div_ = View<double>("df_div", static_cast<std::size_t>(dist_ ? nExt_ : n));
     uf_ = View<double>("df_uf",
                        geom_.nbr.extent(0));  // ABC divergence-free face field (per CSR face)
     faceFieldBuilt_ = false;
@@ -1243,7 +1410,7 @@ class AmrFlow {
             [this](View<const double> r, View<double> z) { runMgVcycle(velMG_, r, z); });
       else
         momSolver_.setPreconditioner(
-            [this](View<const double> r, View<double> z) { runMgVcycle(momMG_, r, z); });
+            [this](View<const double> r, View<double> z) { runMgVcycle(momMG_[momMGnow_], r, z); });
     }
     pcg_.setVcycle(2, 2, 60, 0.8);
     pcg_.setSingular(true);
@@ -1368,6 +1535,7 @@ class AmrFlow {
   void step(int momIters = 100, int presIters = 60) {
     requireOperator("step");
     requireCurrentOperator();
+    refreshDomainValues();
     const Index n = n_;
     const double idiag = rho_ / dt_;
     lastMomIters_ = 0;
@@ -1380,7 +1548,9 @@ class AmrFlow {
       Kokkos::deep_copy(u0_[c], View<const double>(u_[c]));
     // −∇p^n is constant across the outer iterations (pressure is projected once, after the loop,
     // like flow's single per-step projection) ⇒ hoist it out.
-    syncScalar(p_);  // ghost tail of pⁿ before the gradient reads (no-op single-rank)
+    // Ghost tail of pⁿ before the gradient reads (no-op single-rank and periodic). Refilled here
+    // every step, so the two values of a linear wall extrapolation are always of one time level.
+    syncScalar(p_, ScalarFill::Pressure);
     spAdd(SP_GLUE, spT0);
     auto spT = spMark();
     grad3(geom_, View<const double>(p_), gx_[0], gx_[1], gx_[2]);
@@ -1416,6 +1586,8 @@ class AmrFlow {
           buildFou(geom_, View<const double>(u_[0]), View<const double>(u_[1]),
                    View<const double>(u_[2]), rho_, View<const double>(rscale_), advDiag_, advCoef_,
                    ufv, useUf);
+        if (implicitFou_ && domain_.active())
+          foldDomainAdvection(fold_, fill_, advDiag_, advCoef_);
         for (int c = 0; c < 3; ++c) {
           if (implicitFou_)
             deferredSou(geom_, View<const double>(u_[0]), View<const double>(u_[1]),
@@ -1454,17 +1626,23 @@ class AmrFlow {
         cfApply(cfMom_, View<const double>(u_[c]), bmom_);
         // Momentum ξ-row seam correction (sampled mode; rscale re-folded at upload).
         cfApply(gpsMomDelta_, View<const double>(u_[c]), bmom_);
+        if (domain_.active())
+          foldDomainRhs(fold_, fill_, c, advect_ && implicitFou_, bmom_);
         spAdd(SP_CF, spT);
         spT = spMark();
+        MomentumOp op = momOp_;
+        if (domain_.active())
+          op.diag = momDiag_[static_cast<std::size_t>(c)];
+        momMGnow_ = momMGof_[static_cast<std::size_t>(c)];
         // P4 (opt-in): the velocity-MG used as the *solver* — MG-preconditioned defect correction,
         // no Krylov (the flow RB-GS/velocity-MG mirror; cannot break down on the non-symmetric
         // operator) — vs the default MG-preconditioned BiCGStab. Both reach the same solution (the
         // matvec is the exact operator); the choice only trades robustness for convergence rate.
         lastMomIters_ +=
-            (momMGSolver_ ? momSolver_.solveDefectCorrection(
-                                momOp_, u_[c], View<const double>(bmom_), momIters, momTol_)
-                          : momSolver_.solveBiCGStab(momOp_, u_[c], View<const double>(bmom_),
-                                                     momIters, momTol_))
+            (momMGSolver_ ? momSolver_.solveDefectCorrection(op, u_[c], View<const double>(bmom_),
+                                                             momIters, momTol_)
+                          : momSolver_.solveBiCGStab(op, u_[c], View<const double>(bmom_), momIters,
+                                                     momTol_))
                 .iters;
         spAdd(SP_MOMSOLVE, spT);
       }
@@ -1494,6 +1672,7 @@ class AmrFlow {
   /// Pressure projection of the current velocity in place.
   void project(int presIters = 60) {
     requireOperator("project");
+    refreshDomainValues();
     const Index n = n_;
     auto spT = spMark();
     syncVel();  // ghost tails of u* for the divergence (+ the ghost-closed overlay delta)
@@ -1626,7 +1805,7 @@ class AmrFlow {
           std::fprintf(stderr, "[amr pres] vcycle %2d |r|=%.6e\n", it + 1, rn);
         }
       }
-      Kokkos::deep_copy(phi_, presMG_.x(0));
+      Kokkos::deep_copy(leaves(phi_), presMG_.x(0));
       lastPresIters_ = presIters;
     }
     spAdd(SP_PRES, spT);
@@ -1640,7 +1819,7 @@ class AmrFlow {
   /// RHS divergence (aperture or ghost-closed).
   void finishProjection(Index n) {
     // u*'s ghost tail is current (project() synced it and u is untouched since); φ's is not.
-    syncScalar(phi_);
+    syncScalar(phi_, ScalarFill::Increment);
     buildFaceField(geom_, View<const double>(u_[0]), View<const double>(u_[1]),
                    View<const double>(u_[2]), View<const double>(phi_), uf_);
     // 2nd-order C/F face values (setCfScheme), VELOCITY part only: the distance-weighted
@@ -2092,11 +2271,20 @@ class AmrFlow {
   void syncVel() {
     if (dist_)
       dhex_.exchange3(u_[0], u_[1], u_[2]);
+    if (domain_.active())
+      fillDomainVelocity(fill_, u_[0], u_[1], u_[2]);
   }
-  /// Refresh the ghost tail of one cell scalar (p, φ, Krylov scratch).
-  void syncScalar(View<double> v) {
+  /// Refresh the ghost tail of one cell scalar; `rule` says what a domain ghost holds (p and φ
+  /// differ there, Krylov scratch has none).
+  void syncScalar(View<double> v, ScalarFill rule = ScalarFill::None) {
     if (dist_)
       dhex_.exchange(v);
+    if (domain_.active() && rule != ScalarFill::None)
+      fillDomainScalar(fill_, v, wallPressureLinear_ && rule == ScalarFill::Pressure);
+  }
+  /// The leaf part of a cell field (`v` itself when it has no ghost tail).
+  View<double> leaves(View<double> v) const {
+    return Kokkos::subview(v, Kokkos::pair<std::size_t, std::size_t>(0, n_));
   }
   /// Global sum (identity single-rank).
   double allSum(double s) const {
@@ -2739,7 +2927,10 @@ class AmrFlow {
   /// measured shipped default (§11.4); `presBottom_` is `auto`.
   typename Multigrid<3, Bits>::Bottom presBottom_ = Multigrid<3, Bits>::Bottom::Auto;
   Index presBottomExtent_ = 4;
-  MomentumMG<Bits> momMG_;  // Galerkin velocity multigrid (momentum preconditioner)
+  std::array<MomentumMG<Bits>, 3> momMG_;  // Galerkin velocity multigrid (momentum preconditioner);
+                                           // only [0] is built unless slip faces need more
+  std::array<std::size_t, 3> momMGof_{};   // the hierarchy of each velocity component
+  std::size_t momMGnow_ = 0;               // the one the running solve is preconditioned with
   VelocityMG<Bits> velMG_;  // rediscretized staircase velocity multigrid (alternative)
   MomentumOp momOp_;
   MomentumSolver<Bits> momSolver_;
@@ -2784,6 +2975,18 @@ class AmrFlow {
   std::vector<double> adaptP_;
   std::array<std::vector<std::array<double, 3>>, 3> adaptGradU_;  // distributed transfer grads
   std::vector<std::array<double, 3>> adaptGradP_;
+
+  // ---- closed domain faces (docs/amr_domain_bc.md; empty on an all-periodic box) ---------------
+  DomainConditions bc_;                  // what setDomainBc asked for
+  bool bcStale_ = false;                 // a prescribed velocity changed since the last step
+  bool wallPressureLinear_ = true;       // setWallPressure
+  DomainGhosts<Bits> domain_;            // the ghost slots (host registry)
+  DomainFill fill_;                      // their values
+  DomainFold fold_;                      // the ghost columns taken out of the momentum operator
+  DomainInflow inflow_;                  // the flux balance of the prescribed velocities
+  std::array<View<double>, 3> momDiag_;  // momentum diagonal per component, ghosts folded in
+  std::array<std::vector<double>, 3> momDiagHost_;
+  std::vector<std::vector<std::pair<Index, double>>> momGhostCols_;  // setSolid scratch
 
   // ---- distributed context (initMpi; all null/empty single-rank) -----------------------------
   DistributedOctree<3, Bits>* dist_ = nullptr;  // the ORB block + communicator

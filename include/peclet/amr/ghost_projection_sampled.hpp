@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -78,6 +79,9 @@ struct GhostOverlaySampled {
   std::vector<double> sampW;
   std::vector<int8_t> sampFluid;  ///< [base.n*15] virtual position is fluid (gradient cascade)
   std::vector<Index> rowOf;       ///< [numLeaves] row index of a leaf, -1 if none
+  /// A closed domain face (0..5) that a chain or a sample cloud reaches, −1 if none does. Such an
+  /// overlay must not be used (docs/amr_domain_bc.md §4.6).
+  int domainFace = -1;
   // build census (printed by the builder):
   long nIdentity = 0, nLS2 = 0, nLS1 = 0, nDegraded = 0, nSolidSlot = 0, nMixedFace = 0,
        nSignForced = 0;
@@ -476,6 +480,7 @@ struct GpsCloud {
   double rhoFactor;
   long maxN;
   bool discovery;
+  std::atomic<int>& domainFace;  ///< GhostOverlaySampled::domainFace, set by any leaf's cloud
 
   // The order key: the Morton code of the slot's GLOBAL lo corner. `loOf` serves local leaves and
   // ghosts alike (a ghost's lo IS its owner's, in this block's frame), so the key of a leaf is the
@@ -502,6 +507,10 @@ struct GpsCloud {
     for (int d = 0; d < 3; ++d) {
       qlo[d] = static_cast<long>(std::floor((p[d] - origin[d] - rho[d]) / h0[d])) - fr.shiftG[d];
       qhi[d] = static_cast<long>(std::floor((p[d] - origin[d] + rho[d]) / h0[d])) - fr.shiftG[d];
+      if (pres.closedDomainFace(2 * d) && qlo[d] + fr.shiftG[d] < 0)
+        domainFace = 2 * d;
+      if (pres.closedDomainFace(2 * d + 1) && qhi[d] + fr.shiftG[d] >= fr.gfine[d])
+        domainFace = 2 * d + 1;
     }
     std::vector<Index> slots;
     detail::forEachCoveringSlot(
@@ -941,7 +950,8 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
   // study measures — it is never on by default.
   const double gpsRhoFactor = rhoFactor > 0.0 ? rhoFactor : 2.2;
   const long gpsMaxN = maxSamples > 0 ? maxSamples : 0;
-  const detail::GpsCloud<Bits> cloud{pres, geo, fr, gpsRhoFactor, gpsMaxN, discovery};
+  std::atomic<int> domainFace{-1};
+  const detail::GpsCloud<Bits> cloud{pres, geo, fr, gpsRhoFactor, gpsMaxN, discovery, domainFace};
 
   ov.rowOf.assign(static_cast<std::size_t>(n), -1);
   ov.sampStart.assign(1, 0);
@@ -990,6 +1000,10 @@ inline GhostOverlaySampled buildGhostOverlaySampled(
   }
 
   detail::gpsAppendStages(ov, stages, sfPer, mfPer);
+  ov.domainFace = domainFace;
+  for (const Index s : ov.sampIdx)
+    if (const int f = pres.domainFaceOf(s); f >= 0)
+      ov.domainFace = f;
   std::fprintf(stderr,
                "[peclet.amr] sampled ghost overlay: %lld rows | slots identity %ld, LS2 %ld, "
                "LS1 %ld, degraded %ld, solid %ld | csr %lld | sign-forced faces %ld, closed mixed "

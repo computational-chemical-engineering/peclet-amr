@@ -159,7 +159,7 @@ class Poisson:
 
     def __init__(self, octree: Octree, periodic: bool = True) -> None:
         """
-        Build the multigrid hierarchy from `octree`. periodic=True solves the singular periodic problem (constant null space removed each cycle).
+        Build the multigrid hierarchy from `octree`. periodic=True solves the singular periodic problem (constant null space removed each cycle). periodic=False means u = 0 on the six faces of the box: the operator is then not singular and no mean is removed.
         """
 
     @property
@@ -187,7 +187,7 @@ class Poisson:
 
 class Flow:
     """
-    Collocated incompressible Stokes/Navier-Stokes step on an Octree with a cut-cell immersed boundary (no-slip on an SDF solid). step() = implicit viscous momentum predictor + Almgren-Bell-Colella rotational projection, whose pressure Poisson equation is solved by multigrid-preconditioned CG (the hierarchy continues below the octree's root brick; `diagnostics.pressure_mg_levels`). The box is TRIPLY PERIODIC and the only driving is a uniform body force (set_body_force); a wall is an immersed solid. Any consistent unit system: density [mass/length^3], dynamic viscosity [mass/(length*time)], dt [time], lengths those of the Octree's extent. Iterate step() to a steady state or march in time; velocities and pressure are per-leaf (num_leaves,) arrays in Z-order slots.
+    Collocated incompressible Stokes/Navier-Stokes step on an Octree with a cut-cell immersed boundary (no-slip on an SDF solid). step() = implicit viscous momentum predictor + Almgren-Bell-Colella rotational projection, whose pressure Poisson equation is solved by multigrid-preconditioned CG (the hierarchy continues below the octree's root brick; `diagnostics.pressure_mg_levels`). The box is periodic unless set_domain_bc closes a face with a wall, a prescribed velocity or a symmetry plane; the flow is driven by those velocities and by a uniform body force (set_body_force). Any consistent unit system: density [mass/length^3], dynamic viscosity [mass/(length*time)], dt [time], lengths those of the Octree's extent. Iterate step() to a steady state or march in time; velocities and pressure are per-leaf (num_leaves,) arrays in Z-order slots.
     """
 
     @overload
@@ -218,12 +218,17 @@ class Flow:
 
     def set_solid_spheres(self, centers: Annotated[NDArray[numpy.float64], dict(order='C', writable=False)], radii: Annotated[NDArray[numpy.float64], dict(order='C', writable=False)], periodic: bool = True) -> None:
         """
-        set_solid for a UNION OF SPHERES, evaluated natively instead of through a Python callback — the porous-media geometry. `centers` is (M,3), `radii` is (M,) or (1,), both in length units; `periodic` uses the minimum-image convention over the octree's own box extent. Prefer this to set_solid at bed scale: set_solid samples the SDF tens of times per leaf (operator build, overlay classification at virtual positions, the openness probe), so a Python callback dominates everything else — measured >1h43m of pure numpy on an 11.35M-leaf 180-sphere bed before the GPU ran a single kernel.
+        set_solid for a UNION OF SPHERES, evaluated natively instead of through a Python callback — the porous-media geometry. `centers` is (M,3), `radii` is (M,) or (1,), both in length units; `periodic` uses the minimum-image convention over the octree's own box extent, on all three axes: pass False when set_domain_bc closes one, or a sphere that sticks out through a closed face comes back in at the opposite one. Prefer this to set_solid at bed scale: set_solid samples the SDF tens of times per leaf (operator build, overlay classification at virtual positions, the openness probe), so a Python callback dominates everything else — measured >1h43m of pure numpy on an 11.35M-leaf 180-sphere bed before the GPU ran a single kernel.
         """
 
     def set_body_force(self, fx: float, fy: float, fz: float) -> None:
         """
-        Set the body force per unit volume [force/length^3] driving the flow, e.g. a mean pressure gradient -dp/dx along x. It is the only driving the periodic box has. Default (0, 0, 0).
+        Set the body force per unit volume [force/length^3] driving the flow, e.g. a mean pressure gradient -dp/dx along x. It is the only driving a fully periodic box has. Default (0, 0, 0).
+        """
+
+    def set_domain_bc(self, face: str, type: str, velocity: Sequence[float] = [0.0, 0.0, 0.0], pressure: float = 0.0) -> None:
+        """
+        Set the condition on one face of the domain box. `face` is one of '-x', '+x', '-y', '+y', '-z', '+z'; `type` is 'periodic' (the default on every face), 'wall' (no slip), 'inflow' (prescribed `velocity` [length/time] at the face: an inlet, an outlet of known velocity, or a lid with a tangential velocity) or 'slip' (symmetry plane: zero normal velocity, zero normal derivative of the tangential components). 'outflow' and 'pressure', which will take `pressure` [force/length^2], are not available yet and raise. A non-zero `velocity` on any other type than 'inflow', or a non-zero `pressure` on these types, raises. Call before set_solid; afterwards the velocity of an 'inflow' face may change (it takes effect at the next step), but changing a type raises. set_solid raises if only one face of an axis is periodic, if fewer than two leaves span a closed axis, or if the prescribed velocities do not balance to zero net volume flux in every connected part of the fluid. Samples of the SDF outside a closed face are taken at their mirror image. Not available on a DistributedOctree.
         """
 
     def set_advection(self, on: bool) -> None:
@@ -392,7 +397,7 @@ class FlowDiagnostics:
 
     def face_topology(self) -> dict:
         """
-        The face CSR topology face_field() is indexed by, as a dict of arrays: 'start' (num_leaves+1 row offsets, int64), 'nbr' (neighbour leaf per (sub)face, int64), 'axis' (0/1/2, int32), 'dir' (+1/-1 from the owning cell toward the neighbour, int32), 'raw_area' (world area the ADVECTIVE flux uses -- the FINE area at a 2:1 sub-face, so a coarse face's four sub-faces sum to the coarse area), 'dist' (world centre distance, 1.5*h_fine at a 2:1 sub-face), 'alpha' (face openness in [0, 1]) and 'upup_i' / 'upup_j' (the second upwind probes the SOU/Koren reconstruction samples, -1 where none). A 2:1 sub-face is a slot whose two incident leaves have different Octree.levels(); its centroid is the FINER leaf's face centre. Host-copied on every call -- a diagnostic, not a step-loop read-out. Under MPI a neighbour index >= num_leaves is a ghost slot of this rank's registry, whose world centre (like every slot's) is row `slot` of 'cell_center', an (num_leaves + num_ghost_cells, 3) array. The SEAM RECONSTRUCTION tables of docs/amr_cf_convective.md come with it: 'seam' (one descriptor id per face slot, -1 = a plain slot that takes the ordinary SOU/Koren line), the per-descriptor 'samp_i' / 'samp_j' (the tangential-sample record when i / j is the COARSE cell of a 2:1 sub-face, else -1), 'uu_rec_i' / 'uu_rec_j' (the upstream probe's record when the second upwind cell of i / j crosses a level, else -1) and 'd1_i' / 'd1_j' (world half width along the face axis), and the record CSR 'rec_start', 'rec_cell', 'rec_w', 'rec_dist' (the world probe distance, used only where a record is an UPSTREAM probe). All empty with set_cf_scheme(0 = standard), which builds no tables. Rank-local under MPI.
+        The face CSR topology face_field() is indexed by, as a dict of arrays: 'start' (num_leaves+1 row offsets, int64), 'nbr' (neighbour leaf per (sub)face, int64), 'axis' (0/1/2, int32), 'dir' (+1/-1 from the owning cell toward the neighbour, int32), 'raw_area' (world area the ADVECTIVE flux uses -- the FINE area at a 2:1 sub-face, so a coarse face's four sub-faces sum to the coarse area), 'dist' (world centre distance, 1.5*h_fine at a 2:1 sub-face), 'alpha' (face openness in [0, 1]) and 'upup_i' / 'upup_j' (the second upwind probes the SOU/Koren reconstruction samples, -1 where none). A 2:1 sub-face is a slot whose two incident leaves have different Octree.levels(); its centroid is the FINER leaf's face centre. Host-copied on every call -- a diagnostic, not a step-loop read-out. Under MPI a neighbour index >= num_leaves is a ghost slot of this rank's registry, whose world centre (like every slot's) is row `slot` of 'cell_center', an (num_leaves + num_ghost_cells, 3) array; with closed domain faces (set_domain_bc) such a slot is the mirror image of a cell. The SEAM RECONSTRUCTION tables of docs/amr_cf_convective.md come with it: 'seam' (one descriptor id per face slot, -1 = a plain slot that takes the ordinary SOU/Koren line), the per-descriptor 'samp_i' / 'samp_j' (the tangential-sample record when i / j is the COARSE cell of a 2:1 sub-face, else -1), 'uu_rec_i' / 'uu_rec_j' (the upstream probe's record when the second upwind cell of i / j crosses a level, else -1) and 'd1_i' / 'd1_j' (world half width along the face axis), and the record CSR 'rec_start', 'rec_cell', 'rec_w', 'rec_dist' (the world probe distance, used only where a record is an UPSTREAM probe). All empty with set_cf_scheme(0 = standard), which builds no tables. Rank-local under MPI.
         """
 
     @property
@@ -452,6 +457,11 @@ class FlowDiagnostics:
     def set_uf_advection(self, on: bool) -> None:
         """
         ABLATION. The advecting velocity of the momentum advection: the projected, divergence-free face field uf (ON, the shipped Almgren-Bell-Colella scheme) or, with on=False, the un-projected 1/2(u_i+u_j) cell->face average that the first step uses before any projection has run. It is the ONE discretization difference between this solver and peclet.flow's SolverColocated on a uniform grid; turning it off makes the two agree to solver tolerance (docs/amr_flow_uniform_parity.md).
+        """
+
+    def set_wall_pressure(self, rule: str) -> None:
+        """
+        How the momentum predictor obtains the pressure on a 'wall' or 'inflow' domain face (Flow.set_domain_bc): 'linear' (default) extrapolates through the two cells next to the face, second order; 'copy' takes the value of the cell at the face, peclet.flow's rule, first order where dp/dn is not zero. 'linear' copies too where the inner cell is solid or of another octree level. Takes effect at the next step.
         """
 
     def set_seam_reconstruction(self, on: bool) -> None:

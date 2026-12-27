@@ -43,6 +43,7 @@ endforeach()
 # amr_facegeom       device face-geometry assembly
 # amr_multigrid      device multigrid V-cycle
 # amr_domain_poisson per-face domain boundary conditions of the pressure operator + MG-PCG, docs/amr_domain_bc.md
+# amr_domain_bc      closed domain faces (wall, inflow, slip) of the collocated flow, docs/amr_domain_bc.md
 # amr_mg_lift        the level below the root brick (root lift) vs the deeper-tree emulation
 # amr_mg_bottom      the exact (agglomerated GraphAMG-PCG) coarsest-level solve, docs/amr_mg_depth.md §6.6
 # amr_fv_openness    device openness-folded operator
@@ -53,7 +54,7 @@ endforeach()
 # amr_stability_guard  no face-acceleration kick: seeded-checkerboard growth + dt-independent steady
 #                    state (flow doc/collocated_varrho_forces.md §7.6; suite-wide register)
 foreach(t IN ITEMS block_octree_view amr_fv_op amr_assembly amr_momentum_assembly amr_facegeom
-                   amr_multigrid amr_domain_poisson amr_mg_lift amr_mg_bottom amr_fv_openness amr_kappa_restrict
+                   amr_multigrid amr_domain_poisson amr_domain_bc amr_mg_lift amr_mg_bottom amr_fv_openness amr_kappa_restrict
                    amr_kappa_dirichlet
                    amr_pcg amr_momentum amr_flow_solver amr_stability_guard)
   _amr_test_exe(test_${t})

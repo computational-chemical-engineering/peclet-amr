@@ -251,6 +251,64 @@ One face of an axis periodic and the other not; fewer than two leaves across a n
 an open face; sealed inlet pocket; explicit ghost projection or sampled band reaching a domain face; staircase velocity MG with
 domain faces; `set_domain_bc_profile` until WO6; more than one rank until WO5.
 
+### 4.10 As built (WO2): the wall pressure rule, and what it gives
+
+**The rule.** At a `wall` or `inflow` face the predictor's `−∇pⁿ` uses a ghost value `p_g = 2 p_1 − p_2` (`p_1` the cell at the face,
+`p_2` the next one inward), so that the face value `½(p_1 + p_g)` is `1.5 p_1 − 0.5 p_2`. `diagnostics.set_wall_pressure('copy')` takes
+`p_g = p_1`. The switch acts at the next step; no operator depends on it.
+
+- **Faces.** `p_g = p_1` under both rules where `p_2` is solid, decoupled (a pocket cell) or of another octree level, and at `slip`
+  faces, where the mirror image is exact. An `inflow` face, a lid included, follows the wall rule.
+- **Second ghost layer.** It holds a copy of its mirror cell. No pressure gradient reads it.
+- **Cut cells.** Their one-sided gradient (`1.5 p_i − 2 p_j + 0.5 p_k`, away from the solid) reaches the ghost when the cut cell is the
+  second one from the wall. With `linear` it reduces to `p_i − p_1`, exact for a linear pressure. With `copy` it gives
+  `1.5 (p_i − p_1)`, half too large where `∂p/∂n ≠ 0` [D]. flow should check this case when it takes the rule over.
+- **`φ`** is copied under both rules. The projection and its energy bound (§4.2) do not change.
+- **Edges and corners.** There is no ghost behind an edge or a corner of the box. A cell there has one ghost per closed face, each
+  extrapolated along its own normal.
+- **Time level.** The ghosts are filled at the start of each step, just before the gradient, from the pressure of that moment:
+  after a step, a `set_pressure` or an adaptation alike, `p_1` and `p_2` belong to the same time level.
+- **Multigrid.** No level sees the rule. The pressure hierarchy has zero flux at every closed face on every level, the levels below
+  the root brick included. The momentum hierarchy starts from the viscous operator with the ghost columns folded into the diagonal
+  (velocity rule only), and its coarse levels are Galerkin products of that. The upwind entry of an `inflow` face is folded into the
+  operator each step, but the preconditioner does not contain it, as it contains no advection elsewhere.
+
+**Results** (`tests/test_amr_domain_bc.cpp`, `tests/study/amr_lid_cavity.py`, `tests/study/flow_parity`; one rank, one thread, double):
+
+| Check | `linear` | `copy` |
+|---|---|---|
+| G1, parity with flow, 20 steps, advection on: lid / slip side / plug flow, max Δu; max Δ(p − mean) | not comparable | 1.7e-13 / 3.2e-13 / 1.2e-13; at most 4.0e-13 |
+| G2, lid cavity Re 100, 64²×4, against Ghia et al.: rms u, v | 0.00203, 0.00444 | 0.00203, 0.00444 |
+| the same, steps until the largest change per step is below 1e-6 | 188 | 364 |
+| the same, `div(uf)` | 1.5e-13 | 1.6e-13 |
+| G3, Poiseuille, deviation / (GH²/μ) | 2.9e-16 | 2.9e-16 |
+| G4, half channel against full, plug flow in and out, advection on, max Δu/U | 8.8e-15 | 1.1e-14 |
+| G4 with a sphere cut by the slip face (21 cut cells there), max Δu/U | 9.3e-15 | 9.4e-15 |
+| Fluid at rest under a force normal to the walls, 15 cells, max abs(v) after 10 steps | 1.0e-17 | 1.9e-3 |
+| Lid on each of the six faces in turn, largest difference in u | 2.2e-16 | 2.2e-16 |
+| Graded cavity, refined during the run against from the start, max Δu; `div(uf)` | 2.5e-6; 1e-14 | 1.1e-5; 1e-14 |
+
+- **Cut cell at a wall, advection on.** A sphere sticks out of the lower wall of a body-force channel; reference: the same walls made
+  part of the solid in a taller periodic box, both with the aperture projection. Mean velocity after 40 steps differs from the
+  reference by 4.41e-3 at N = 16 and 1.15e-3 at N = 32 (order 1.9) with either rule. The rules differ from each other by 2.2e-5
+  and 2.2e-7 (relative). The reference has its own error, so this shows consistency and not the error of either.
+- **First step from `p = 0`.** Both rules give the same bits, since every ghost is 0. From the second step on they differ
+  (3.4e-2 in u in a lid cavity with a body force).
+- **Restart** (`set_velocity` + `set_pressure`, linear rule). Without advection the run continues bit for bit. With advection it does
+  not (7.4e-4 in u three steps later in the test case): the projected face velocity `uf` is not part of the saved state, so the first
+  step advects with `½(u_i + u_j)`. This has nothing to do with the walls.
+
+**Other points of the build.**
+
+- `div(uf)` is at solver tolerance only without cut cells. With them `diagnostics.divergence_norm_face()` also reads large on a fully
+  periodic box: 0.10 for a sphere on 16³ with the aperture projection, against 0.14 for the cell divergence. Not examined further.
+- The balance of the prescribed velocities is checked per connected part of the fluid: in `set_solid`, and before the next step after
+  a velocity has changed. A part with unbalanced flux in a closed box is refused even if the total balances.
+- `set_solid_spheres(periodic=True)`, the default, applies the minimum image on all axes, the closed ones too. The docstring says to
+  pass `False` there; the call does not check it.
+- `outflow` and `pressure` raise until WO4. A `Flow` on a `DistributedOctree` with a closed face raises at any rank count until WO5.
+- Not covered here: orders of accuracy, large time steps and graded meshes with a manufactured solution (G5, G6 in WO3); GPU (WO7).
+
 ## 5. Changes per file
 
 | File (`include/peclet/amr/`) | Change |

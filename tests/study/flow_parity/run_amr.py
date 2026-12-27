@@ -2,7 +2,7 @@
 """Run one parity case on peclet.amr's collocated solver (uniform grid, lmax=0) and dump to .npz.
 
 Usage: run_amr.py <case.json> <out.npz>
-The leaf field is de-Morton'd onto the (N,N,nz) x-fastest array flow uses, so the two dumps
+The leaf field is de-Morton'd onto the (N,Ny,nz) x-fastest array flow uses, so the two dumps
 are directly comparable cell for cell.
 """
 import json
@@ -26,7 +26,8 @@ def main():
     cfg = json.load(open(sys.argv[1]))
     out = sys.argv[2]
     N, nz = cfg["N"], cfg["nz"]
-    cells = [N, N, nz]
+    Ny = cfg.get("Ny", N)
+    cells = [N, Ny, nz]
     oct_ = amr.Octree(cells=cells, lmax=0, origin=[0.0, 0.0, 0.0], spacing=1.0)
     f = amr.Flow(oct_, density=cfg["rho"], viscosity=cfg["mu"], dt=cfg["dt"])
     f.set_advection(cfg["advection"])
@@ -38,6 +39,13 @@ def main():
         f.diagnostics.set_uf_advection(cfg["uf_advection"])
     if "ghost_gradient" in cfg:
         f.diagnostics.set_ghost_gradient(cfg["ghost_gradient"])
+    if "mom_rtol" in cfg:
+        f.set_momentum_tolerance(cfg["mom_rtol"])
+        f.set_pressure_tolerance(cfg["pres_rtol"])
+    for face, bc in cfg.get("domain_bc", {}).items():
+        f.set_domain_bc(face, **bc)
+    if "wall_pressure" in cfg:
+        f.diagnostics.set_wall_pressure(cfg["wall_pressure"])
     if cfg.get("body_force"):
         f.set_body_force(*cfg["body_force"])
 
@@ -76,9 +84,9 @@ def main():
     ff = f.face_field()
 
     def grid(a):
-        g = np.empty(N * N * nz)
+        g = np.empty(N * Ny * nz)
         g[perm] = a
-        return g.reshape(N, N, nz)
+        return g.reshape(N, Ny, nz)
 
     np.savez(
         out,
