@@ -110,7 +110,7 @@ FaceGeom assembleFaceGeom(const AmrPoisson<3, Bits>& ap, const std::vector<char>
   emit.g.ov = ov;
   for (int d = 0; d < 3; ++d)
     emit.g.h0[d] = ap.h0()[d];
-  emit.g.periodic = ap.periodic();
+  emit.g.faces = ap.domainFaces();
   emit.g.hasOpen = ap.hasOpenness();
   for (int d = 0; d < 3; ++d)
     emit.g.fineExt[d] = ap.fineExt()[d];

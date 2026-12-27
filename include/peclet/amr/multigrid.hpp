@@ -168,12 +168,21 @@ class Multigrid {
   template <class OpenFn>
   void build(const Octree& finest, const Vec<Dim>& h0, OpenFn&& openFn, bool periodic = true,
              bool immersedWall = false, bool liftRoot = true, Index bottomExtent = 4) {
+    build(finest, h0, std::forward<OpenFn>(openFn), DomainFaces::fromPeriodic(periodic),
+          immersedWall, liftRoot, bottomExtent);
+  }
+  /// The openness build with one boundary condition per domain face, the same on every level
+  /// (docs/amr_domain_bc.md §4.7). With a Dirichlet face the operator is not singular: leave
+  /// `setRemoveMean` off, and call `PCG::setSingular(false)`.
+  template <class OpenFn>
+  void build(const Octree& finest, const Vec<Dim>& h0, OpenFn&& openFn, const DomainFaces& faces,
+             bool immersedWall = false, bool liftRoot = true, Index bottomExtent = 4) {
     bottomExtent_ = bottomExtent;
     hmg_ = std::make_unique<AmrMultigrid<Dim, Bits>>();
     hmg_->build(finest, h0, liftRoot, bottomExtent);
     hmg_->setOrigin(origin_);
     hmg_->setOpenness(std::forward<OpenFn>(openFn));
-    hmg_->setPeriodic(periodic);          // non-periodic ⇒ homogeneous Dirichlet domain walls
+    hmg_->setDomainFaces(faces);
     hmg_->setImmersedWall(immersedWall);  // true ⇒ velocity operator (solid faces = no-slip walls)
     buildFromHostMg();
   }
@@ -186,11 +195,17 @@ class Multigrid {
   /// openness ladder's own output and must be carried over, not re-sampled.
   void buildRaw(const Octree& finest, const Vec<Dim>& h0, std::vector<double> alphaRaw,
                 bool periodic = true, bool liftRoot = true, Index bottomExtent = 4) {
+    buildRaw(finest, h0, std::move(alphaRaw), DomainFaces::fromPeriodic(periodic), liftRoot,
+             bottomExtent);
+  }
+  /// `buildRaw` with one boundary condition per domain face.
+  void buildRaw(const Octree& finest, const Vec<Dim>& h0, std::vector<double> alphaRaw,
+                const DomainFaces& faces, bool liftRoot = true, Index bottomExtent = 4) {
     bottomExtent_ = bottomExtent;
     hmg_ = std::make_unique<AmrMultigrid<Dim, Bits>>();
     hmg_->build(finest, h0, liftRoot, bottomExtent);
     hmg_->setOpennessRaw(std::move(alphaRaw));
-    hmg_->setPeriodic(periodic);
+    hmg_->setDomainFaces(faces);
     buildFromHostMg();
   }
 

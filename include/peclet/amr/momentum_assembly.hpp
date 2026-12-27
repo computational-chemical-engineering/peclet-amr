@@ -200,7 +200,7 @@ MomentumOp assembleMomentum(const AmrCutCell<Bits>& ccop, const BlockOctreeView<
   geom.ov = ov;
   for (int d = 0; d < 3; ++d)
     geom.h0[d] = ccop.lap().h0()[d];
-  geom.periodic = ccop.lap().periodic();
+  geom.faces = ccop.lap().domainFaces();
   geom.hasOpen = false;
   for (int d = 0; d < 3; ++d)
     geom.fineExt[d] = ccop.lap().fineExt()[d];

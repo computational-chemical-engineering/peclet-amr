@@ -27,10 +27,13 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "peclet/amr/block_octree.hpp"
 #include "peclet/amr/common.hpp"
+#include "peclet/amr/domain_ghosts.hpp"
 #include "peclet/amr/face_csr.hpp"  // shared host+device FV (weight-CSR) row kernels
 #include "peclet/amr/leaf_field.hpp"
 #include "peclet/core/common/host_parallel.hpp"
@@ -205,11 +208,30 @@ class AmrPoisson {
 
   Index numLeaves() const { return t_->numLeaves(); }
 
-  /// Boundary condition: periodic (default) wraps every face; non-periodic treats a
-  /// domain-boundary face as a homogeneous Dirichlet wall at half a cell (see
-  /// `boundaryDiag`), which `forEachFaceNeighbor` then skips (no neighbour cell).
-  void setPeriodic(bool p) { periodic_ = p; }
-  bool periodic() const { return periodic_; }
+  /// Boundary condition per domain face (docs/amr_domain_bc.md §4.2). Periodic (the default) wraps
+  /// the face. Neumann and Dirichlet faces have no neighbour cell, so `forEachFaceNeighbor` skips
+  /// them; a Dirichlet face adds its homogeneous value at half a cell through `boundaryDiag`.
+  ///
+  /// CAVEAT: `boundaryDiag` enters the ASSEMBLED operator only (`assembleFv`, `applyFvShared`, the
+  /// device FvOp). The matrix-free `applyLaplacian` / `residual` / `gaussSeidel`, and with them the
+  /// serial `AmrMultigrid::vcycle`, leave it out: they treat a Dirichlet face as zero flux. The
+  /// quadratic C/F value (`coarseStar`) still takes its tangential samples through the periodic
+  /// wrap, so it is right only where the coarse/fine faces stay clear of the non-periodic faces.
+  /// @throws std::invalid_argument if one face of an axis is periodic and the other is not.
+  void setDomainFaces(const DomainFaces& faces) {
+    static_assert(Dim <= 3, "DomainFaces holds the faces of at most three axes");
+    for (int d = 0; d < Dim; ++d)
+      if ((faces.at(d, -1) == DomainFace::Periodic) != (faces.at(d, +1) == DomainFace::Periodic))
+        throw std::invalid_argument(
+            std::string("amr::AmrPoisson::setDomainFaces: only one face of the ") + "xyz"[d] +
+            " axis is periodic; a periodic axis needs both");
+    faces_ = faces;
+  }
+  const DomainFaces& domainFaces() const { return faces_; }
+  /// All faces periodic (true) or all homogeneous Dirichlet (false).
+  void setPeriodic(bool p) { setDomainFaces(DomainFaces::fromPeriodic(p)); }
+  /// Whether every domain face is periodic.
+  bool periodic() const { return faces_.allPeriodic(); }
 
   /// Immersed no-slip (Dirichlet) wall mode. OFF (default) ⇒ the Neumann/openness operator
   /// (the pressure Poisson): a solid-adjacent face just loses its flux (α<1). ON ⇒ the
@@ -223,11 +245,11 @@ class AmrPoisson {
 
   /// Σ over leaf `i`'s Dirichlet-wall faces of the wall weight A_f/(½·cellWidth), folded
   /// into the operator diagonal so a wall cell sees a u=0 wall at half a cell (making the
-  /// operator non-singular). Two contributions: domain-boundary faces weighted by α (only
-  /// when non-periodic), and — when `immersedWall_` — the solid fraction (1−α) of every
-  /// interior face (the immersed no-slip wall of the velocity operator).
+  /// operator non-singular). Two contributions: Dirichlet domain faces weighted by α
+  /// (a Neumann domain face adds nothing), and — when `immersedWall_` — the solid fraction (1−α) of
+  /// every interior face (the immersed no-slip wall of the velocity operator).
   double boundaryDiag(Index i) const {
-    if (periodic_ && !immersedWall_)
+    if (faces_.allPeriodic() && !immersedWall_)
       return 0.0;
     auto b = t_->bounds(i);
     const auto& lo = b[0];
@@ -240,11 +262,10 @@ class AmrPoisson {
       for (int dir = -1; dir <= 1; dir += 2) {
         const long pc = (dir > 0) ? static_cast<long>(lo[axis]) + static_cast<long>(si)
                                   : static_cast<long>(lo[axis]) - 1;
-        const bool domainBoundary =
-            !periodic_ && (pc < 0 || pc >= static_cast<long>(fineExt_[axis]));
-        if (domainBoundary)
+        const DomainFace type = faceType(pc, axis, dir);
+        if (type == DomainFace::Dirichlet)
           s += faceOpenness(i, axis, dir) * wall;  // domain Dirichlet wall (open part)
-        else if (immersedWall_)
+        else if (type == DomainFace::Periodic && immersedWall_)
           s += (1.0 - faceOpenness(i, axis, dir)) * wall;  // immersed no-slip wall (solid part)
       }
     }
@@ -280,9 +301,9 @@ class AmrPoisson {
       for (int dir = -1; dir <= 1; dir += 2) {
         const long pc = (dir > 0) ? static_cast<long>(lo[axis]) + static_cast<long>(si)
                                   : static_cast<long>(lo[axis]) - 1;
-        // Non-periodic: a domain-boundary face has no neighbour cell (it is a Dirichlet
-        // wall handled by boundaryDiag) — skip it.
-        if (!periodic_ && (pc < 0 || pc >= static_cast<long>(fineExt_[axis])))
+        // A non-periodic domain face has no neighbour cell (Neumann: no flux; Dirichlet: a wall
+        // handled by boundaryDiag) — skip it.
+        if (faceType(pc, axis, dir) != DomainFace::Periodic)
           continue;
         std::array<long, Dim> p{};
         for (int d = 0; d < Dim; ++d)
@@ -593,6 +614,11 @@ class AmrPoisson {
   const Vec<Dim>& origin() const { return origin_; }
 
  private:
+  /// Type of the face behind which the fine coordinate `pc` lies; Periodic for an interior face.
+  DomainFace faceType(long pc, int axis, int dir) const {
+    return (pc < 0 || pc >= static_cast<long>(fineExt_[axis])) ? faces_.at(axis, dir)
+                                                               : DomainFace::Periodic;
+  }
   Coord wrap(long c, int axis) const {
     long e = static_cast<long>(fineExt_[axis]);
     return static_cast<Coord>(((c % e) + e) % e);
@@ -625,7 +651,7 @@ class AmrPoisson {
   std::array<long, Dim> frameShift_{};          // block global fine origin (0 single-rank)
   std::vector<double> alpha_;  // per-(leaf+ghost) per-face openness (kFaces per row), or empty
   bool hasOpen_ = false;
-  bool periodic_ = true;       // false ⇒ homogeneous Dirichlet domain walls (boundaryDiag)
+  DomainFaces faces_;          // per-face domain boundary condition (default: periodic)
   bool immersedWall_ = false;  // true ⇒ velocity operator: (1−α) interior faces are no-slip walls
 };
 
@@ -727,12 +753,14 @@ class AmrMultigrid {
   std::size_t numLevels() const { return levels_.size(); }
   const AmrPoisson<Dim, Bits>& op(std::size_t L = 0) const { return ops_[L]; }
 
-  /// Apply a boundary condition to every level (periodic default, or non-periodic
-  /// homogeneous Dirichlet). Call after build().
-  void setPeriodic(bool p) {
+  /// Apply the per-face boundary conditions to every level (`AmrPoisson::setDomainFaces`, whose
+  /// caveat on the serial V-cycle applies). Call after build().
+  void setDomainFaces(const DomainFaces& faces) {
     for (auto& o : ops_)
-      o.setPeriodic(p);
+      o.setDomainFaces(faces);
   }
+  /// All faces periodic (true) or all homogeneous Dirichlet (false). Call after build().
+  void setPeriodic(bool p) { setDomainFaces(DomainFaces::fromPeriodic(p)); }
 
   /// Enable the immersed no-slip (Dirichlet) wall on every level — the velocity operator.
   /// Call after setOpenness() (the wall is derived per level from that level's coarsened

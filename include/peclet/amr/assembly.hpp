@@ -44,7 +44,7 @@ struct FvFaceEmit {
   Coord fineExt[Dim] = {};   ///< periodic-wrap modulus per axis
   Real h0[Dim] = {};         ///< finest cell width PER AXIS (Phase 3); set by the emitters
   bool hasOpen = false;
-  bool periodic = true;
+  DomainFaces faces;  ///< per-face domain boundary condition (default: periodic)
   bool immersedWall = false;
 
   static constexpr int kFaces = 2 * Dim;
@@ -84,9 +84,15 @@ struct FvFaceEmit {
     return v;
   }
 
+  /// Type of the face behind which the fine coordinate `pc` lies; Periodic for an interior face.
+  KOKKOS_INLINE_FUNCTION DomainFace faceType(long pc, int axis, int dir) const {
+    return (pc < 0 || pc >= static_cast<long>(fineExt[axis])) ? faces.at(axis, dir)
+                                                              : DomainFace::Periodic;
+  }
+
   /// Σ over leaf i's Dirichlet-wall faces of A_f/(½·cellWidth) — mirrors AmrPoisson::boundaryDiag.
   KOKKOS_INLINE_FUNCTION double bcDiag(Index i) const {
-    if (periodic && !immersedWall)
+    if (faces.allPeriodic() && !immersedWall)
       return 0.0;
     std::array<Coord, Dim> lo = M::from_code(ov.codes(i)).decode();
     const Coord si = Coord(Coord(1) << ov.levels(i));
@@ -96,10 +102,10 @@ struct FvFaceEmit {
       for (int dir = -1; dir <= 1; dir += 2) {
         const long pc = (dir > 0) ? static_cast<long>(lo[axis]) + static_cast<long>(si)
                                   : static_cast<long>(lo[axis]) - 1;
-        const bool domainBoundary = !periodic && (pc < 0 || pc >= static_cast<long>(fineExt[axis]));
-        if (domainBoundary)
+        const DomainFace type = faceType(pc, axis, dir);
+        if (type == DomainFace::Dirichlet)
           s += openness(i, axis, dir) * wall;
-        else if (immersedWall)
+        else if (type == DomainFace::Periodic && immersedWall)
           s += (1.0 - openness(i, axis, dir)) * wall;
       }
     }
@@ -117,7 +123,7 @@ struct FvFaceEmit {
       for (int dir = -1; dir <= 1; dir += 2) {
         const long pc = (dir > 0) ? static_cast<long>(lo[axis]) + static_cast<long>(si)
                                   : static_cast<long>(lo[axis]) - 1;
-        if (!periodic && (pc < 0 || pc >= static_cast<long>(fineExt[axis])))
+        if (faceType(pc, axis, dir) != DomainFace::Periodic)
           continue;
         std::array<Coord, Dim> p = lo;
         p[axis] = wrap(pc, axis);
@@ -147,7 +153,7 @@ struct FvFaceEmit {
   }
 };
 
-/// Assemble the FvOp entirely on the device from a host AmrPoisson's geometry (h0, periodicity,
+/// Assemble the FvOp entirely on the device from a host AmrPoisson's geometry (h0, domain faces,
 /// immersed-wall mode, fine extent, and openness) + a device BlockOctreeView. The openness array is
 /// staged to the device once (it is the only host input — the expensive face walk + weight build
 /// runs on device). Result equals the host AmrPoisson::assembleFv CSR bit-for-bit on OpenMP.
@@ -157,7 +163,7 @@ FvOp assembleFv(const AmrPoisson<Dim, Bits>& ap, const BlockOctreeView<Dim, Bits
   emit.ov = ov;
   for (int d = 0; d < Dim; ++d)
     emit.h0[d] = ap.h0()[d];
-  emit.periodic = ap.periodic();
+  emit.faces = ap.domainFaces();
   emit.immersedWall = ap.immersedWall();
   emit.hasOpen = ap.hasOpenness();
   for (int d = 0; d < Dim; ++d)
