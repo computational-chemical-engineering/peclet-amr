@@ -761,6 +761,9 @@ class AmrFlow {
     allocateStepState(n);
     n_ = n;
     ready_ = true;
+    builtRho_ = rho_;
+    builtMu_ = mu_;
+    builtDt_ = dt_;
     prof.phase("overlays upload + state alloc");
   }
 
@@ -1345,8 +1348,24 @@ class AmrFlow {
                                "finish_adapt)");
   }
 
+  /// density, viscosity and dt are baked into the momentum operator by setSolid. Stepping after one
+  /// of them changed would combine the new rho/dt on the right-hand side with the old operator: a
+  /// wrong step without a message. Refuse it instead.
+  void requireCurrentOperator() const {
+    if (rho_ == builtRho_ && mu_ == builtMu_ && dt_ == builtDt_)
+      return;
+    throw std::runtime_error(
+        "amr::AmrFlow::step: dt, density or viscosity changed after setSolid built the momentum "
+        "operator (dt " +
+        std::to_string(builtDt_) + " -> " + std::to_string(dt_) +
+        "). Rebuild first (Python): read velocity()/pressure(), set_dt, set_solid (it zeroes "
+        "both), "
+        "then set_velocity()/set_pressure()");
+  }
+
   void step(int momIters = 100, int presIters = 60) {
     requireOperator("step");
+    requireCurrentOperator();
     const Index n = n_;
     const double idiag = rho_ / dt_;
     lastMomIters_ = 0;
@@ -2644,6 +2663,8 @@ class AmrFlow {
   Vec<3> h0_ = detail::filledVec<3>(1.0);
   Vec<3> origin_{};
   double rho_ = 1.0, mu_ = 1.0, dt_ = 1e6;
+  // The values the current operator was built with (setSolid); see requireCurrentOperator().
+  double builtRho_ = 1.0, builtMu_ = 1.0, builtDt_ = 1e6;
   Vec<3> f_{};
   bool presPCG_ = true;
   bool presDbgSpdDone_ = false;  // one-shot debug SPD probe (PECLET_AMR_PRES_DEBUG)

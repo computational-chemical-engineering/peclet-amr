@@ -226,6 +226,21 @@ def test_state_before_set_solid_is_a_runtime_error():
             call()
 
 
+def test_set_dt_after_set_solid_must_rebuild():
+    """dt is part of the momentum operator: a step with a stale operator is refused."""
+    f = _flow()
+    f.set_solid(_plane)
+    f.step()
+    dt = 0.5
+    f.set_dt(dt)
+    with pytest.raises(RuntimeError, match="changed after setSolid built the momentum operator"):
+        f.step()
+    f.set_solid(_plane)
+    f.step()
+    f.set_dt(dt)  # unchanged value: nothing to rebuild
+    f.step()
+
+
 def test_existing_checks_are_unchanged():
     """The checks that predate this file keep their RuntimeError and message."""
     with pytest.raises(RuntimeError, match=r"2\*\*lmax"):
