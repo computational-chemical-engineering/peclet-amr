@@ -565,6 +565,11 @@ class AmrFlow {
     bc_.velocity[f] = velocity;
     bcStale_ = true;
   }
+  /// Whether both domain faces normal to axis `d` (0..2) are periodic.
+  bool axisPeriodic(int d) const {
+    return bc_.type[static_cast<std::size_t>(2 * d)] == DomainBcType::Periodic &&
+           bc_.type[static_cast<std::size_t>(2 * d + 1)] == DomainBcType::Periodic;
+  }
   /// Pressure at a wall or inflow face in the predictor's −∇pⁿ: "linear" (the default) extrapolates
   /// p through the two cells next to the face, "copy" takes the cell's own value (`peclet.flow`'s
   /// rule, first order where ∂p/∂n ≠ 0). The increment φ is copied under both. Takes effect at the

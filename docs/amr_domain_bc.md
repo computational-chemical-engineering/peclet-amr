@@ -304,8 +304,8 @@ domain faces; `set_domain_bc_profile` until WO6; more than one rank until WO5.
   periodic box: 0.10 for a sphere on 16³ with the aperture projection, against 0.14 for the cell divergence. Not examined further.
 - The balance of the prescribed velocities is checked per connected part of the fluid: in `set_solid`, and before the next step after
   a velocity has changed. A part with unbalanced flux in a closed box is refused even if the total balances.
-- `set_solid_spheres(periodic=True)`, the default, applies the minimum image on all axes, the closed ones too. The docstring says to
-  pass `False` there; the call does not check it.
+- `set_solid_spheres(periodic=True)`, the default, applies the minimum image along the axes whose two domain faces are periodic
+  only (WO3): a sphere that sticks out through a closed face leaves no solid at the opposite one. `periodic=False` never wraps.
 - `outflow` and `pressure` raise until WO4. A `Flow` on a `DistributedOctree` with a closed face raises at any rank count until WO5.
 - Not covered here: orders of accuracy, large time steps and graded meshes with a manufactured solution (G5, G6 in WO3); GPU (WO7).
 

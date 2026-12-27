@@ -34,6 +34,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <Kokkos_Core.hpp>
@@ -536,7 +537,8 @@ class Flow : public Releasable {
   // classification at virtual positions, the openness probe), so at bed scale the callback, not
   // the solve, dominates: measured >1h43m of pure numpy on an 11.35M-leaf 180-sphere bed before
   // the GPU was touched once. `centers` is (M,3) and `radii` is (M,) or a single scalar-valued
-  // (1,) array; `periodic` applies the minimum-image convention over the octree's own extent.
+  // (1,) array; `periodic` applies the minimum-image convention over the octree's own extent,
+  // along the axes whose two domain faces are periodic.
   void set_solid_spheres(nb::ndarray<const double, nb::c_contig> centers,
                          nb::ndarray<const double, nb::c_contig> radii, bool periodic) {
     if (centers.ndim() != 2 || centers.shape(1) != 3)
@@ -554,6 +556,31 @@ class Flow : public Releasable {
       cz[i] = cp[3 * i + 2];
       rr[i] = oneR ? rp[0] : rp[i];
     }
+    // The query wraps all three axes or none. With closed and periodic axes mixed, ask for none
+    // and add the images along the periodic ones as spheres of their own.
+    const bool wrap[3] = {periodic && flow_.axisPeriodic(0), periodic && flow_.axisPeriodic(1),
+                          periodic && flow_.axisPeriodic(2)};
+    const bool wrapAll = wrap[0] && wrap[1] && wrap[2];
+    if (!wrapAll && (wrap[0] || wrap[1] || wrap[2])) {
+      std::vector<double>* c[3] = {&cx, &cy, &cz};
+      for (int d = 0; d < 3; ++d) {
+        if (!wrap[d])
+          continue;
+        const double L = extent_[d];
+        const std::size_t k = rr.size();
+        for (std::size_t i = 0; i < k; ++i)  // a centre inside the box keeps its bits
+          (*c[d])[i] -= L * std::floor(((*c[d])[i] - origin_[d]) / L);
+        for (const double shift : {-L, L})
+          for (std::size_t i = 0; i < k; ++i) {
+            const double x[3] = {cx[i], cy[i], cz[i]};
+            const double r = rr[i];
+            cx.push_back(x[0] + (d == 0 ? shift : 0.0));
+            cy.push_back(x[1] + (d == 1 ? shift : 0.0));
+            cz.push_back(x[2] + (d == 2 ? shift : 0.0));
+            rr.push_back(r);
+          }
+      }
+    }
     // Layer 2-for-core (suite/docs/archive/AMR_GEOMETRY_SETUP_REQUIREMENTS.md): the per-query
     // brute-force scan over all M spheres — measured 1.18 us/eval at M=180, 94% of the whole
     // setSolid — is retired for the candidate-grid + equal-radius query. BIT-IDENTICAL to the old
@@ -561,7 +588,7 @@ class Flow : public Releasable {
     // templated setSolid inlines the query, so there is no std::function indirection left either.
     geom::SphereBedQuery q(std::move(cx), std::move(cy), std::move(cz), std::move(rr),
                            Vec<3>{origin_[0], origin_[1], origin_[2]},
-                           Vec<3>{extent_[0], extent_[1], extent_[2]}, periodic);
+                           Vec<3>{extent_[0], extent_[1], extent_[2]}, wrapAll);
     flow_.setSolid(q);
   }
 
@@ -1201,9 +1228,10 @@ NB_MODULE(_amr, m) {
            "callback — the porous-media geometry. `centers` is (M,3), `radii` is (M,) or (1,), "
            "both in "
            "length units; "
-           "`periodic` uses the minimum-image convention over the octree's own box extent, on all "
-           "three axes: pass False when set_domain_bc closes one, or a sphere that sticks out "
-           "through a closed face comes back in at the opposite one. "
+           "`periodic` uses the minimum-image convention over the octree's own box extent, along "
+           "the axes whose two domain faces are periodic: a sphere that sticks out through a face "
+           "closed by set_domain_bc does not come back in at the opposite one. periodic=False "
+           "never wraps. "
            "Prefer this to set_solid at bed scale: set_solid samples the SDF tens of times per "
            "leaf (operator build, overlay classification at virtual positions, the openness "
            "probe), so a Python callback dominates everything else — measured >1h43m of pure "

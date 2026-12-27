@@ -87,3 +87,40 @@ def test_lid_cavity_runs_and_type_is_fixed_after_set_solid():
     f.set_domain_bc("+y", "inflow", velocity=(2.0, 0.0, 0.0))
     with pytest.raises(RuntimeError, match=r"face '\+y' cannot change its type"):
         f.set_domain_bc("+y", "wall")
+
+
+def _spheres(walls, centers, periodic, steps=3):
+    """A 16^3 box, the y faces closed when `walls`, around spheres of radius 0.2."""
+    t = amr.Octree([16, 16, 16], lmax=0, spacing=1.0 / 16)
+    f = amr.Flow(t, density=1.0, viscosity=0.1, dt=0.1)
+    if walls:
+        f.set_domain_bc("-y", "wall")
+        f.set_domain_bc("+y", "wall")
+    f.set_body_force(1.0, 0.0, 0.0)
+    f.set_solid_spheres(np.array(centers), np.array([0.2]), periodic=periodic)
+    for _ in range(steps):
+        f.step(200, 200)
+    solid = ~np.asarray(f.is_fluid())
+    y = np.asarray(t.centers())[:, 1]
+    return solid, y, f.velocities(), f.pressure()
+
+
+def test_sphere_cut_by_closed_face_does_not_come_back_at_the_opposite_one():
+    c = [[0.5, 0.05, 0.5]]  # only the y axis matters
+    solid, y, u, p = _spheres(True, c, periodic=True)
+    ref = _spheres(True, c, periodic=False)
+    assert solid[y < 0.1].any() and not solid[y > 0.7].any()
+    assert np.array_equal(solid, ref[0])
+    assert np.array_equal(u, ref[2]) and np.array_equal(p, ref[3])
+    # The box without walls has the sphere's other part at the top.
+    assert _spheres(False, c, periodic=True, steps=0)[0][y > 0.7].any()
+
+
+def test_sphere_wraps_the_periodic_axes_of_a_box_with_walls():
+    """Cut by the -y wall and by the periodic x seam: the same as its x image given by hand."""
+    solid, y, u, p = _spheres(True, [[0.02, 0.05, 0.5]], periodic=True)
+    ref = _spheres(True, [[0.02, 0.05, 0.5], [1.02, 0.05, 0.5]], periodic=False)
+    assert not solid[y > 0.7].any()
+    assert np.array_equal(solid, ref[0])
+    assert np.allclose(u, ref[2], rtol=0, atol=1e-12) and np.allclose(p, ref[3], rtol=0, atol=1e-10)
+    assert solid.sum() > _spheres(True, [[0.02, 0.05, 0.5]], periodic=False, steps=0)[0].sum()
