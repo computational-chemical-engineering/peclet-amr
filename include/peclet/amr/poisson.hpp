@@ -18,8 +18,8 @@
 // Multigrid: the hierarchy is the octree coarsened uniformly one level at a time
 // (coarsenIf over all sibling groups). Restriction averages children -> parent;
 // prolongation is piecewise-constant (correction scheme). Smoother is
-// lexicographic Gauss-Seidel over the Z-order leaf slots. Periodic BCs only (the
-// natural first target); the singular null space is fixed by mean removal.
+// lexicographic Gauss-Seidel over the Z-order leaf slots. Each domain face is periodic,
+// zero-flux or u = 0 (`setDomainFaces`); a singular operator is fixed by mean removal.
 //
 #ifndef PECLET_AMR_POISSON_HPP
 #define PECLET_AMR_POISSON_HPP
@@ -212,11 +212,9 @@ class AmrPoisson {
   /// the face. Neumann and Dirichlet faces have no neighbour cell, so `forEachFaceNeighbor` skips
   /// them; a Dirichlet face adds its homogeneous value at half a cell through `boundaryDiag`.
   ///
-  /// CAVEAT: `boundaryDiag` enters the ASSEMBLED operator only (`assembleFv`, `applyFvShared`, the
-  /// device FvOp). The matrix-free `applyLaplacian` / `residual` / `gaussSeidel`, and with them the
-  /// serial `AmrMultigrid::vcycle`, leave it out: they treat a Dirichlet face as zero flux. The
-  /// quadratic C/F value (`coarseStar`) still takes its tangential samples through the periodic
-  /// wrap, so it is right only where the coarse/fine faces stay clear of the non-periodic faces.
+  /// CAVEAT: the quadratic C/F value (`coarseStar`) still takes its tangential samples through the
+  /// periodic wrap, so it is right only where the coarse/fine faces stay clear of the non-periodic
+  /// faces.
   /// @throws std::invalid_argument if one face of an axis is periodic and the other is not.
   void setDomainFaces(const DomainFaces& faces) {
     static_assert(Dim <= 3, "DomainFaces holds the faces of at most three axes");
@@ -270,6 +268,18 @@ class AmrPoisson {
       }
     }
     return s;
+  }
+
+  /// Whether the constant is a null vector of the operator: no cell has a wall term
+  /// (`boundaryDiag`), so neither a Dirichlet domain face nor an immersed no-slip wall fixes the
+  /// level.
+  bool singular() const {
+    if (!immersedWall_ && !faces_.anyDirichlet())
+      return true;
+    for (Index i = 0; i < numLeaves(); ++i)
+      if (boundaryDiag(i) != 0.0)
+        return false;
+    return true;
   }
 
   /// Cell width along `axis` (Phase 3: per axis).
@@ -461,6 +471,7 @@ class AmrPoisson {
           uii = coarseStar(u, i, j, axis);  // i coarser: correct our value for this sub-face
         acc += a * c * (uj - uii);
       });
+      acc = addWallFlux(i, ui, acc);
       out[static_cast<std::size_t>(i)] = acc / cellVolume(i);
     }
   }
@@ -542,7 +553,7 @@ class AmrPoisson {
       out[static_cast<std::size_t>(i)] = fvApplyRow(op, i, uacc);
   }
 
-  /// out = L u (periodic FV Laplacian).
+  /// out = L u, matrix-free: face fluxes plus the Dirichlet wall term of `boundaryDiag`.
   void applyLaplacian(const std::vector<double>& u, std::vector<double>& out) const {
     const Index n = numLeaves();
     out.assign(static_cast<std::size_t>(n), 0.0);
@@ -552,6 +563,7 @@ class AmrPoisson {
       forEachFaceNeighbor(i, [&](Index j, Real c, int, double a) {
         acc += a * c * (u[static_cast<std::size_t>(j)] - ui);
       });
+      acc = addWallFlux(i, ui, acc);
       out[static_cast<std::size_t>(i)] = acc / cellVolume(i);
     }
   }
@@ -568,6 +580,7 @@ class AmrPoisson {
       forEachFaceNeighbor(i, [&](Index j, Real c, int, double a) {
         acc += a * c * (u[static_cast<std::size_t>(j)] - ui);
       });
+      acc = addWallFlux(i, ui, acc);
       double r = rhs[static_cast<std::size_t>(i)] - acc / cellVolume(i);
       res[static_cast<std::size_t>(i)] = r;
       s += cellVolume(i) * r * r;
@@ -580,7 +593,7 @@ class AmrPoisson {
     const Index n = numLeaves();
     for (int s = 0; s < sweeps; ++s)
       for (Index i = 0; i < n; ++i) {
-        double sumOff = 0.0, diag = 0.0;
+        double sumOff = 0.0, diag = boundaryDiag(i);
         forEachFaceNeighbor(i, [&](Index j, Real c, int, double a) {
           sumOff += a * c * u[static_cast<std::size_t>(j)];
           diag += a * c;
@@ -614,6 +627,12 @@ class AmrPoisson {
   const Vec<Dim>& origin() const { return origin_; }
 
  private:
+  /// `acc` plus the flux through leaf `i`'s Dirichlet walls (u = 0 at half a cell). A cell without
+  /// such a wall returns `acc` itself, so periodic results keep every bit.
+  double addWallFlux(Index i, double ui, double acc) const {
+    const double wall = boundaryDiag(i);
+    return wall != 0.0 ? acc - wall * ui : acc;
+  }
   /// Type of the face behind which the fine coordinate `pc` lies; Periodic for an interior face.
   DomainFace faceType(long pc, int axis, int dir) const {
     return (pc < 0 || pc >= static_cast<long>(fineExt_[axis])) ? faces_.at(axis, dir)
@@ -753,8 +772,8 @@ class AmrMultigrid {
   std::size_t numLevels() const { return levels_.size(); }
   const AmrPoisson<Dim, Bits>& op(std::size_t L = 0) const { return ops_[L]; }
 
-  /// Apply the per-face boundary conditions to every level (`AmrPoisson::setDomainFaces`, whose
-  /// caveat on the serial V-cycle applies). Call after build().
+  /// Apply the per-face boundary conditions to every level (`AmrPoisson::setDomainFaces`). Call
+  /// after build().
   void setDomainFaces(const DomainFaces& faces) {
     for (auto& o : ops_)
       o.setDomainFaces(faces);
@@ -770,12 +789,14 @@ class AmrMultigrid {
       o.setImmersedWall(w);
   }
 
-  /// One V-cycle on level L solving L u = rhs (correction scheme).
+  /// One V-cycle on level L solving L u = rhs (correction scheme). The mean is removed on every
+  /// level of a singular operator (`AmrPoisson::singular`).
   void vcycle(std::size_t L, std::vector<double>& u, const std::vector<double>& rhs, int pre = 2,
               int post = 2) {
     if (L + 1 == levels_.size()) {
       ops_[L].gaussSeidel(u, rhs, 40);  // coarsest: solve hard
-      ops_[L].removeMean(u);
+      if (ops_[L].singular())
+        ops_[L].removeMean(u);
       return;
     }
     ops_[L].gaussSeidel(u, rhs, pre);
@@ -809,7 +830,8 @@ class AmrMultigrid {
         u[static_cast<std::size_t>(i)] += ccorr[static_cast<std::size_t>(p)];
     }
     ops_[L].gaussSeidel(u, rhs, post);
-    ops_[L].removeMean(u);
+    if (ops_[L].singular())
+      ops_[L].removeMean(u);
   }
 
   /// Solve the *quadratic* C/F operator L_quad u = rhs by deferred correction: the

@@ -139,6 +139,21 @@ if rank == 0:
     _, rg, _ = pg.solve(bg, cycles=25, tol=0.0)
     check(rg < rg0 * 1e-8, f"graded V-cycle did not converge: {rg0:.2e} -> {rg:.2e}")
 
+    # (c) periodic=False is u = 0 on the box faces: u = sin(pi x) sin(pi y) sin(pi z), second order.
+    errs = []
+    for m in (16, 32):
+        td = core_amr.Octree(cells=[m, m, m], lmax=0, origin=[0, 0, 0], extent=[1.0, 1.0, 1.0])
+        pd = core_amr.Poisson(td, periodic=False)
+        ud = np.prod(np.sin(np.pi * td.centers()), axis=1)
+        bd = -3.0 * np.pi**2 * ud
+        rd0 = pd.residual(np.zeros_like(bd), bd)
+        sol, rd, _ = pd.solve(bd, cycles=60, tol=1e-10 * rd0)
+        check(rd <= 1e-10 * rd0, f"Dirichlet V-cycle did not converge at {m}^3: {rd0:.2e} -> {rd:.2e}")
+        errs.append(np.abs(sol - ud).max())
+    order = np.log2(errs[0] / errs[1])
+    check(order >= 1.9, f"Dirichlet Poisson: max errors {errs}, order {order:.2f}")
+    print(f"Poisson(periodic=False): max error {errs[0]:.2e} {errs[1]:.2e}, order {order:.2f}")
+
     # ------------------------------------------------------------------------------------------
     # Collocated flow: planar Poiseuille between two immersed (cut-cell) walls -> analytic parabola.
     # ------------------------------------------------------------------------------------------

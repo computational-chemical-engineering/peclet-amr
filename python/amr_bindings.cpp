@@ -381,7 +381,8 @@ class Octree : public Releasable {
 // Laplacian (negative-definite, suite sign convention); on a graded octree it is consistent and
 // second-order in the bulk (first-order at coarse/fine faces). `periodic=True` solves the singular
 // periodic problem (the constant null space is removed each cycle); the manufactured RHS b =
-// apply(u_exact) is exactly mean-zero, so the residual drives to round-off. The hierarchy snapshots
+// apply(u_exact) is exactly mean-zero, so the residual drives to round-off. `periodic=False` holds
+// u = 0 on the six box faces. The hierarchy snapshots
 // the octree at construction. (Cut-cell openness is handled by the flow solver, which sets it
 // consistently.)
 class Poisson : public Releasable {
@@ -1134,7 +1135,8 @@ NB_MODULE(_amr, m) {
       .def(
           nb::init<const Octree&, bool>(), nb::arg("octree"), nb::arg("periodic") = true,
           "Build the multigrid hierarchy from `octree`. periodic=True solves the singular periodic "
-          "problem (constant null space removed each cycle).")
+          "problem (constant null space removed each cycle). periodic=False means u = 0 on the six "
+          "faces of the box: the operator is then not singular and no mean is removed.")
       .def_prop_ro("num_leaves", &Poisson::num_leaves, "Leaves on the finest level.")
       .def_prop_ro(
           "num_levels", &Poisson::num_levels,

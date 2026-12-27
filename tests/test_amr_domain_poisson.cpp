@@ -7,6 +7,7 @@
 //   (3) a manufactured Poisson problem converges at second order, uniform and graded;
 //   (4) MG-PCG needs at most 1.5x the iterations of the periodic problem at 64^3.
 //
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <Kokkos_Core.hpp>
@@ -99,7 +100,8 @@ Vec<3> centre(const BO& t, Index i, double h0) {
           (static_cast<double>(o[2]) + half) * h0};
 }
 
-// ---- (1) host == device, and both == an independent count of the boundary terms ----------------
+// ---- (1) host == device == matrix-free, and all == an independent count of the boundary terms
+// ----------------
 void checkOperators(const char* name, const BO& t, const Vec<3>& h0, const DomainFaces& faces,
                     bool immersedWall) {
   auto open = [](const Vec<3>& x, int axis) {
@@ -114,7 +116,7 @@ void checkOperators(const char* name, const BO& t, const Vec<3>& h0, const Domai
   dev.build(t, h0, open, faces, immersedWall);
   PECLET_AMR_CHECK_EQ(host.numLevels(), dev.numLevels());
 
-  int arrays = 0, applies = 0, counts = 0;
+  int arrays = 0, applies = 0, matfree = 0, counts = 0;
   for (std::size_t L = 0; L < host.numLevels(); ++L) {
     const AP& ap = host.op(L);
     const auto H = ap.assembleFv();
@@ -141,6 +143,22 @@ void checkOperators(const char* name, const BO& t, const Vec<3>& h0, const Domai
     applies += diff != 0.0;
 #endif
 
+    // The matrix-free paths: applyLaplacian, residual, and a Gauss-Seidel sweep, which leaves u
+    // unchanged where u solves L u = rhs.
+    std::vector<double> mf, res, gs = x;
+    ap.applyLaplacian(x, mf);
+    ap.residual(x, hx, res);
+    ap.gaussSeidel(gs, hx, 1);
+    double dl = 0.0, dr = 0.0, dg = 0.0;
+    for (std::size_t i = 0; i < hx.size(); ++i) {
+      dl = std::max(dl, std::fabs(mf[i] - hx[i]));
+      dr = std::max(dr, std::fabs(res[i]));
+      dg = std::max(dg, std::fabs(gs[i] - x[i]));
+    }
+    matfree += (dl > 1e-13 * scale) + (dr > 1e-13 * scale) + (dg > 1e-12);
+    PECLET_AMR_CHECK_EQ(ap.singular(), std::all_of(H.bcDiag.begin(), H.bcDiag.end(),
+                                                   [](double b) { return b == 0.0; }));
+
     // Independent of faceType(): the leaf's own box decides which domain faces it touches.
     if (immersedWall)
       continue;
@@ -159,10 +177,12 @@ void checkOperators(const char* name, const BO& t, const Vec<3>& h0, const Domai
       counts += std::fabs(bc - H.bcDiag[static_cast<std::size_t>(i)]) > 1e-13 * std::fabs(bc);
     }
   }
-  std::printf("  [%-22s] levels %zu: differing arrays %d, applies %d, boundary rows %d\n", name,
-              host.numLevels(), arrays, applies, counts);
+  std::printf(
+      "  [%-22s] levels %zu: differing arrays %d, applies %d, matrix-free %d, boundary rows %d\n",
+      name, host.numLevels(), arrays, applies, matfree, counts);
   PECLET_AMR_CHECK_EQ(arrays, 0);
   PECLET_AMR_CHECK_EQ(applies, 0);
+  PECLET_AMR_CHECK_EQ(matfree, 0);
   PECLET_AMR_CHECK_EQ(counts, 0);
 }
 
@@ -300,6 +320,9 @@ void run() {
   checkOperators("PP DD NN", graded, cube, DomainFaces{{P, P, D, D, N, N}}, false);
   checkOperators("ND NN DN", graded, box, DomainFaces{{N, D, N, N, D, N}}, false);
   checkOperators("NN NN NN", graded, cube, DomainFaces::uniform(N), false);
+  checkOperators("DD DD DD", graded, cube, DomainFaces::uniform(D), false);
+  checkOperators("PP PP PP", graded, cube, DomainFaces{}, false);
+  checkOperators("PP PP PP, immersed wall", graded, cube, DomainFaces{}, true);
   checkOperators("DN ND PP, immersed wall", graded, cube, kMixed, true);
 
   checkBool();

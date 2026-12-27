@@ -37,6 +37,13 @@ struct DomainFaces {
         return false;
     return true;
   }
+  /// Whether some face holds u = 0.
+  PECLET_HD bool anyDirichlet() const {
+    for (int f = 0; f < 6; ++f)
+      if (type[f] == DomainFace::Dirichlet)
+        return true;
+    return false;
+  }
 };
 
 }  // namespace peclet::amr
