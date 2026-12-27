@@ -90,7 +90,7 @@ if rank == 0:
 
     # VTU export: one cell per leaf, field reads back exactly.
     field = levels.astype(np.float64)
-    path = "core_amr_serial_test.vtu"
+    path = f"core_amr_serial_test_{os.getpid()}.vtu"
     t.write_vtu(path, "level", field)
     txt = open(path).read()
     ncells = int(txt.split('NumberOfCells="')[1].split('"')[0])
