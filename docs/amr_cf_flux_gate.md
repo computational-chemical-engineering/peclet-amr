@@ -295,7 +295,8 @@ exonerated by the 2026-08-27 bisection; open question 1, §11).
 - `buildCfUfDelta`: the face callback tests `cfFace(i, j)` in place of
   `Lj != Li && fluidOk(i) && fluidOk(j)`; the vel body is the emitter call with `scale = 1`. The
   φ part: see §6.7.
-- `buildCfGradDelta`: `if (!regularOk(i)) return;` stays; in the first sweep `cf[axis][s] = true`
+- `buildCfGradDelta` (**superseded 2026-12-27**: the side re-weighting (a) is gone, because it did not
+  conserve momentum; what remains is (b), gated per face as here): `if (!regularOk(i)) return;` stays; in the first sweep `cf[axis][s] = true`
   only when `cfFace(i, j)`; in the second sweep the `coarse*` substitution (b) fires only when
   `cfFace(i, j)`. The side reweighting (a) is a row property and is unchanged in form; its trigger
   is now "a PASSING C/F face on this axis". Rationale: D and G must be paired face by face
@@ -490,7 +491,7 @@ Argued from the mechanism of the recorded instability, not from a test pass.
    gradient reads is the matching subset. There is no new invisible component to accumulate.
 
    *Correction (2026-09-22, review): the pairing is exact for the SUPPORT and NOT for the
-   weights, on mixed sides.* `buildCfGradDelta`'s side reweighting (a) is triggered per axis and
+   weights, on mixed sides.* (The re-weighting described here was removed on 2026-12-27.) `buildCfGradDelta`'s side reweighting (a) is triggered per axis and
    side, not per sub-face: at a coarse regular row whose 2:1 side carries both cut and regular
    fine children across one face, ONE passing sub-face sets `cf[axis][s]`, and the reweighting
    `(w − ½)` is then applied to EVERY open face of that side — the withheld sub-faces included.

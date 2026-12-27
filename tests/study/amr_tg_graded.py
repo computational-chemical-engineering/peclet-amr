@@ -246,20 +246,22 @@ def gate():
         if r["arm"] == "G" and r["cfl"] == 1.0 and r["m7r"] > 0.05:
             bad.append(f"eps_cf/m2r = {r['m7r']:.3e} > 0.05 at N={r['N']} CFL=1")
     # (4) The graded solver still converges, and to the same answer. Second order is a 32 -> 64
-    # statement (measured 2.07, docs/amr_tg_graded.md §3); the 16 -> 32 rung the gate can afford is
+    # statement (measured 2.29, docs/amr_tg_graded.md §3); the 16 -> 32 rung the gate can afford is
     # PRE-ASYMPTOTIC -- the shell is four cells across there -- and reads ~1.2, so the gate floors
     # it at 0.9 and pins the levels themselves instead.
     for cfl in (0.5, 2.0):
         a = next(r for r in rows if r["arm"] == "G" and r["N"] == 16 and r["cfl"] == cfl)
         b = next(r for r in rows if r["arm"] == "G" and r["N"] == 32 and r["cfl"] == cfl)
         o = np.log2(a["m3"] / b["m3"])
-        print(f"# graded m3 order 16->32 at CFL {cfl:g}: {o:.2f} (pre-asymptotic; 2.22 at 32->64)")
+        print(f"# graded m3 order 16->32 at CFL {cfl:g}: {o:.2f} (pre-asymptotic; 2.29 at 32->64)")
         if o < 0.9:
             bad.append(f"graded m3 order {o:.2f} < 0.9 at CFL {cfl:g}")
     # (5) The error levels themselves, +-5 % of what docs/amr_tg_graded.md §3 records. Wide enough
     # for a compiler or thread-count change, narrow enough that a numerics change has to say so.
-    for arm, N, cfl, ref in (("G", 16, 0.5, 1.2388e-01), ("G", 32, 0.5, 5.2383e-02),
-                             ("G", 32, 1.0, 4.7745e-02), ("U", 32, 0.5, 5.7998e-03)):
+    # Graded levels re-recorded 2026-12-27 with the shared-face-pressure gradient (1.2388e-01,
+    # 5.2383e-02, 4.7745e-02 before it).
+    for arm, N, cfl, ref in (("G", 16, 0.5, 1.2501e-01), ("G", 32, 0.5, 4.6612e-02),
+                             ("G", 32, 1.0, 4.2402e-02), ("U", 32, 0.5, 5.7998e-03)):
         r = next(x for x in rows if x["arm"] == arm and x["N"] == N and x["cfl"] == cfl)
         if abs(r["m3"] / ref - 1.0) > 0.05:
             bad.append(f"m3 = {r['m3']:.4e} is {100 * (r['m3'] / ref - 1):+.1f} % off the recorded "

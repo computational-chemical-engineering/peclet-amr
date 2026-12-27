@@ -225,6 +225,24 @@ refined mesh, which is the entire point of the package.
   there is (the true-distance probes, L2 ratio 0.81 measured). Worth ~0.22× on a smooth flow;
   less where refinement sits on the feature. Do not reopen this as a sub-face stencil question —
   §12.1 closes that.
+- **B7 — one shared face pressure per 2:1 sub-face** — **DONE 2026-12-27.** The quadratic gradient gave the two cells of a
+  sub-face different face pressures, so the pressure force did not conserve momentum (net drift 1 % of U0 at N = 16 after
+  T = 16). Now both use `p_f = 2/3 p_F + 1/3 p_C*`; drift at round-off. Before -> after:
+
+  | case | before | after |
+  |---|---|---|
+  | graded Taylor-Green, Re 640, N 128: u L2; u max | 1.263e-3; 2.15e-3 | 8.92e-4; 1.84e-3 |
+  | the same, p L2; p max | 6.12e-4; 3.59e-3 | 7.91e-4; 4.96e-3 |
+  | Re 2560, largest w error at t = 2 L/U0 (exact: 0), N 64; N 128 | 1.07e-2; 2.68e-3 | 1.42e-2; 5.23e-3 |
+  | tangential Poiseuille, n 64, L2 | 7.98e-2 | 4.32e-2 |
+  | graded Zick and Homsy against uniform, recipe A; B | 4.59e-3; 1.18e-2 | 2.48e-3; 2.34e-3 |
+
+  Without the part that is one amplitude error in time, the p L2 row reads 3.24e-4 -> 3.31e-4. **Left open:** the larger local
+  error at high Re, probably from the new coarse-cell term h/16 (p_t1t1 + p_t2t2); and a cell-to-cell alternation of p on the
+  fine side, older than this change, which comes from the first-order truncation of the divergence beside the seam (order 1.8
+  at fixed Re). The recorded Taylor-Green ladder keeps mu fixed in cell units, so Re doubles with N: use
+  `tests/study/amr_tg_error_map.py` with a fixed Re for convergence. Derivation: `briefs/seam_momentum_derivation.md`,
+  checked in `briefs/seam_momentum_verdict.md`.
 
 - **A7 — the C/F face-value delta is gated per FACE** — **DONE 2026-09-22.** `buildCfDivDelta` was
   gated per CELL (`rowRegular`) and `buildCfUfDelta` per face-pair fluidity, so at a 2:1 sub-face

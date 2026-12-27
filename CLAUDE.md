@@ -295,15 +295,15 @@ still apply to the leaf halo.
   `rebalance_mpi` rebuild through the same path. Prefer `set_solid_spheres` at bed scale — the
   callback, not the solve, dominates (measured >1h43m of numpy on an 11.35M-leaf bed).
 - `set_dt` is baked into the momentum operator: a dt switch is `velocity()/pressure()` → `set_dt` →
-  `set_solid` → `set_velocity()/set_pressure()`.
+  `set_solid` → `set_velocity()/set_pressure()`. `step()` throws until the rebuild
+  when dt, density or viscosity changed (before 2026-12-27 it stepped on with the stale operator).
 - `core/python/build*/`-style stale trees naming `tpx_amr` were NOT carried over; a fresh
   `build_q` is the recipe.
-- **OPEN DEFECT (2026-09-25) — the pressure gradient at 2:1 seams is not momentum-conservative
-  under the quadratic C/F scheme** (`set_cf_scheme(1)`, the default). On a refined all-fluid
-  periodic box a decaying pressure perturbation puts net momentum in: mean u reached
-  (8.4e-4, −3.6e-3, −1.2e-3) by step 300 at dt = 100 from a 1e-3 seed, the 1e-5 level at dt = 1;
-  with `set_cf_scheme(0)` the mean is conserved to round-off. This is flow
-  `doc/collocated_varrho_forces.md` §13.2's question (is amr's pressure-force / constraint pair
-  exact-transpose at C/F faces?) — here it is not. `amr_stability_guard` removes the box mean
-  from its gated velocity and prints the drift as a report-only probe; the fix (or an explicit
-  acceptance) needs an architect / amr-owner decision BEFORE amr multiphase.
+- **The two cells of a 2:1 sub-face share ONE face pressure in the gradient (`buildCfGradDelta`, 2026-12-27);
+  never restore a per-cell re-weighting of the two sides.** The re-weighting centred each cell's gradient but gave the
+  two cells different face pressures, so under the quadratic scheme (the default) the pressure force put net momentum
+  into a periodic box: 9.9e-3 / 5.2e-4 / 1.9e-5 of U0 at N = 16 / 32 / 64 after T = 16. Now it is round-off, gated by
+  `amr_cf_vector` (8) and G4 of `amr_stability_guard`. The price is an O(h) truncation of G beside the seam, which is
+  local: the L2 error of u falls on the graded Taylor-Green meshes from N = 32 on, but at Re = 2560 the largest w error
+  beside the seam is up to 2.2 times the old one. Derivation, no-go and numbers: `docs/briefs/seam_momentum_verdict.md`,
+  ROADMAP B7.

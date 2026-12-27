@@ -265,8 +265,10 @@ steady solution feels**:
   the distance-weighted interpolation of {u_fine, u_coarse*}: exactly conservative, both incident
   rows share the value;
 - the **pressure gradients** (−∇pⁿ predictor + cell correction) — coarse* substitution in the
-  C/F face gradients *plus* side-reweighting of the ½(g⁻+g⁺) recombination so the sampled
-  gradient lands on the cell center.
+  C/F face gradients, in both cells of the sub-face, so that they share ONE face pressure and the
+  pressure force conserves momentum. (Until 2026-12-27 each cell also re-weighted its two sides to
+  centre its gradient; the two cells then used different face pressures and the box gained momentum:
+  `docs/briefs/seam_momentum_verdict.md`.)
 
 The pressure MATRIX / MG hierarchy / PCG / ghost BiCGStab stay on the standard consistent
 operator — at the projection's fixed point φ→0, the matrix C/F order does not move the steady

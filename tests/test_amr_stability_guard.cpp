@@ -29,13 +29,11 @@
 //     own level) and marched 100 steps at dt in {0.1, 1, 10, 100} beside the unseeded twin.
 //     Measured: A_P = |(pi,pi,pi) amplitude of P - P_twin| (volume-weighted projection on the
 //     per-leaf checkerboard, fluid-mean removed; on the uniform mesh the FFT coefficient) and
-//     U = max|du| on the uniform (lmax = 0) meshes, where the box mean of du is conserved, and
-//     max|du - <du>| on the REFINED ones, du = u - u_twin with its fluid-volume mean removed per
-//     component there only (the kick grows the checkerboard, not the box mean; on a refined mesh
-//     the mean carries a separate, report-only open defect — probeMeanMomentum). Pass iff at step
+//     |P| = the volume-weighted L2 norm of the same dP; and U = max|du|, du = u - u_twin. Pass iff
+//     at step
 //     100 each is <= 2x its step-0 value and
-//     <= (1 + 1e-6)x its step-50 value. A kick fails at dt >= 0.1 (x12 per step at dt = 1).
-//     Run at amr's DEFAULT settings (quadratic C/F scheme, AUTO ghost projection).
+//     <= (1 + 1e-6)x its step-50 value. A kick fails at dt >= 1 (emulated in flow.hpp: x2 to x36
+//     per step). Run at amr's DEFAULT settings (quadratic C/F scheme, AUTO ghost projection).
 //  G3 dt-independence. Sphere meshes, dt in {1, 10, 100}, each marched to
 //     max|du per step| <= 1e-12 max|u|. Pass iff max|u(dt_i) - u(dt_j)| <= 1e-9 max|u|. With the
 //     rotational term switched off a kick is stable but Chorin; G3 is what catches that.
@@ -175,7 +173,7 @@ Leafs leafData(const BO& t, const Flow& f) {
 }
 
 struct G2Measure {
-  double ap, u;
+  double ap, pn, u, mean;
 };
 
 // Seed P and u with eps*checkerboard + eps*random (solid cells stay 0); four disjoint streams.
@@ -199,12 +197,13 @@ void seed(Flow& f, const Leafs& L, Index n) {
 }
 
 // A_P: the (pi,pi,pi) amplitude of dP = P - P_twin (fluid-mean removed: the pressure gauge).
-// U: max|du|, du = u - u_twin -- RAW on a uniform (lmax = 0) mesh, where the box mean of du is
-// conserved and so must be gated too; with its fluid-VOLUME MEAN removed per component on a
-// REFINED mesh only (`removeUMean`), because there the quadratic C/F pressure gradient leaks net
-// momentum at 2:1 seams (a separate open defect, probed below and NOT gated here — see
-// probeMeanMomentum and amr CLAUDE.md "Gotchas"). The kick grows the checkerboard either way.
-G2Measure measure(const Leafs& L, const Flow& fs, const Flow& ft, bool removeUMean) {
+// PN: the volume-weighted L2 norm of dP (same gauge). It bounds A_P from above, so a
+// checkerboard that keeps growing must end up growing it too, and unlike the absolute value of the
+// signed projection A_P it cannot pass through zero while the field decays (refined/sphere at dt =
+// 0.1 does, near step 50: tests/study/amr_guard_long_march.py). The step-50 ratio is therefore
+// gated on PN, not on A_P. U: max|du|, du = u - u_twin, raw on every mesh. MEAN: the largest
+// component of the fluid-volume mean of du: the box momentum per unit mass.
+G2Measure measure(const Leafs& L, const Flow& fs, const Flow& ft) {
   const auto ps = fs.pressure(), pt = ft.pressure();
   const auto us = fs.velocities(), ut = ft.velocities();
   const std::size_t n = ps.size();
@@ -218,15 +217,18 @@ G2Measure measure(const Leafs& L, const Flow& fs, const Flow& ft, bool removeUMe
         su[static_cast<std::size_t>(c)] += L.vol[i] * (us[i * 3 + c] - ut[i * 3 + c]);
     }
   const double mean = sp / sv;
-  double a = 0, um = 0;
+  double a = 0, p2 = 0, um = 0, mm = 0;
   for (std::size_t i = 0; i < n; ++i)
     if (L.fluid[i]) {
-      a += L.vol[i] * L.chk[i] * (ps[i] - pt[i] - mean);
+      const double dp = ps[i] - pt[i] - mean;
+      a += L.vol[i] * L.chk[i] * dp;
+      p2 += L.vol[i] * dp * dp;
       for (int c = 0; c < 3; ++c)
-        um = maxAbs(um, us[i * 3 + c] - ut[i * 3 + c] -
-                            (removeUMean ? su[static_cast<std::size_t>(c)] / sv : 0.0));
+        um = maxAbs(um, us[i * 3 + c] - ut[i * 3 + c]);
     }
-  return {std::fabs(a) / sv, um};
+  for (int c = 0; c < 3; ++c)
+    mm = maxAbs(mm, su[static_cast<std::size_t>(c)] / sv);
+  return {std::fabs(a) / sv, std::sqrt(p2 / sv), um, mm};
 }
 
 // G2 on one mesh and one dt. Returns true on pass; prints the record.
@@ -238,25 +240,26 @@ bool runG2(const Config& cfg, double dt) {
   const Leafs L = leafData(t, fs);
   const Index n = t.numLeaves();
   seed(fs, L, n);
-  const G2Measure m0 = measure(L, fs, ft, cfg.refined);
+  const G2Measure m0 = measure(L, fs, ft);
   G2Measure m50{}, m100{};
   for (int s = 1; s <= kG2Steps; ++s) {
     fs.step(200, 200);
     ft.step(200, 200);
     if (s == kG2Steps / 2)
-      m50 = measure(L, fs, ft, cfg.refined);
+      m50 = measure(L, fs, ft);
   }
-  m100 = measure(L, fs, ft, cfg.refined);
-  const bool okP =
-      std::isfinite(m100.ap) && m100.ap <= 2.0 * m0.ap && m100.ap <= (1 + 1e-6) * m50.ap;
+  m100 = measure(L, fs, ft);
+  const bool okP = std::isfinite(m100.pn) && m100.ap <= 2.0 * m0.ap && m100.pn <= 2.0 * m0.pn &&
+                   m100.pn <= (1 + 1e-6) * m50.pn;
   const bool okU = std::isfinite(m100.u) && m100.u <= 2.0 * m0.u && m100.u <= (1 + 1e-6) * m50.u;
   // Mean per-step multiplier over steps 50..100 (the growth factor a kick would show).
-  const double gP = std::pow(m100.ap / m50.ap, 1.0 / (kG2Steps / 2));
+  const double gP = std::pow(m100.pn / m50.pn, 1.0 / (kG2Steps / 2));
   const double gU = std::pow(m100.u / m50.u, 1.0 / (kG2Steps / 2));
   std::printf(
-      "[G2] %-14s dt=%-5g  A_P: %.4e -> %.4e -> %.4e (x%.6f/step)  U: %.4e -> %.4e -> %.4e "
+      "[G2] %-14s dt=%-5g  A_P: %.3e -> %.3e  |P|: %.4e -> %.4e -> %.4e (x%.6f/step)  U: %.4e -> "
+      "%.4e -> %.4e "
       "(x%.6f/step)  %s\n",
-      cfg.name.c_str(), dt, m0.ap, m50.ap, m100.ap, gP, m0.u, m50.u, m100.u, gU,
+      cfg.name.c_str(), dt, m0.ap, m100.ap, m0.pn, m50.pn, m100.pn, gP, m0.u, m50.u, m100.u, gU,
       (okP && okU) ? "ok" : "FAIL");
   return okP && okU;
 }
@@ -320,14 +323,13 @@ bool runG3(const Config& cfg) {
   return ok;
 }
 
-// REPORT-ONLY PROBE, NOT GATED — an OPEN DEFECT, recorded so it is not hidden by the mean
-// removal in G2's U. With the default quadratic C/F scheme (setCfScheme(1)) the pressure gradient
-// at 2:1 seams is not momentum-conservative: on the refined all-fluid periodic mesh a decaying
-// pressure perturbation puts net momentum into the box (the neutral uniform mode), growing with dt;
-// with setCfScheme(0) the mean is conserved. This is flow doc/collocated_varrho_forces.md §13.2's
-// open question (is amr's pair exact-transpose at C/F faces?) and needs an architect/amr-owner
-// decision before amr multiphase (amr CLAUDE.md "Gotchas"). It is NOT the kick signature.
-void probeMeanMomentum() {
+// G4 momentum. In the refined all-fluid periodic box nothing exerts a net force, so the box mean
+// of u must stay where it was, for both C/F schemes and at every dt. It did not until 2026-12-27:
+// the quadratic scheme's pressure gradient gave the two cells of a 2:1 sub-face different face
+// pressures, and a decaying pressure perturbation left mean u at 3.6e-3 from a 1e-3 seed
+// (docs/briefs/seam_momentum_verdict.md; the repair is in buildCfGradDelta).
+bool runG4() {
+  bool ok = true;
   const Config cfg{"refined/fluid", true, false};
   for (int cf : {1, 0})
     for (double dt : {1.0, 10.0, 100.0}) {
@@ -361,11 +363,15 @@ void probeMeanMomentum() {
       for (int s = 0; s < kG2Steps; ++s)
         f.step(200, 200);
       const auto m1 = meanU();
-      std::printf(
-          "[probe, not gated] mean-u drift, refined/fluid cf=%d dt=%-5g: (%+.3e, %+.3e, "
-          "%+.3e) after %d steps (seed amplitude %.0e)\n",
-          cf, dt, m1[0] - m0[0], m1[1] - m0[1], m1[2] - m0[2], kG2Steps, kEps);
+      double d = 0;
+      for (std::size_t c = 0; c < 3; ++c)
+        d = maxAbs(d, m1[c] - m0[c]);
+      const bool pass = d <= 1e-9 * kEps;
+      std::printf("[G4] refined/fluid cf=%d dt=%-5g |mean u drift| / seed = %.3e  %s\n", cf, dt,
+                  d / kEps, pass ? "ok" : "FAIL");
+      ok = ok && pass;
     }
+  return ok;
 }
 
 }  // namespace
@@ -382,7 +388,7 @@ int main(int argc, char** argv) {
     for (const auto& cfg : cfgs)
       if (cfg.solid)
         PECLET_AMR_CHECK(runG3(cfg));
-    probeMeanMomentum();
+    PECLET_AMR_CHECK(runG4());
   }
   Kokkos::finalize();
   PECLET_AMR_RETURN_TEST_RESULT();

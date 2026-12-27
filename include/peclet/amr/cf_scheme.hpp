@@ -383,16 +383,37 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
   return csr;
 }
 
-/// (G_scheme − G_std) for the ABC cell gradient gradOf/grad3. The standard operator averages the
-/// two side face-gradients with ½/½: out[a] = ½(Σg⁺/n⁺ + Σg⁻/n⁻), g = ±(f_j−f_i)/dist over
-/// α>1e-12 faces. Each face gradient samples ∇f at the MIDPOINT of its two centers (offset
-/// s± = ±dist±/2 from the cell center), so at a C/F-adjacent row the ½/½ recombination misses
-/// the cell center by O(h). The scheme (a) substitutes the coarse* value in each C/F face
-/// gradient (tangentially 2nd-order sample) and (b) recombines the sides with the weights that
-/// put the sampled gradient AT the cell center:
-///     w⁺ = dist⁻/(dist⁺+dist⁻),  w⁻ = dist⁺/(dist⁺+dist⁻)   (½/½ when both sides same-level).
-/// Delta per row/axis = Σ_side (w±−½)·[std side average] + Σ_side w±/n±·[C/F substitutions].
-/// One scalar CSR per output axis, over rows adjacent to a level boundary.
+/// (G_scheme − G_std) for the ABC cell gradient gradOf/grad3: ONE face pressure per 2:1 sub-face,
+/// shared by both cells, so the pressure force conserves momentum exactly.
+///
+/// The standard gradient (half the mean face gradient on the + side plus half the one on the −
+/// side) is already in shared-face form on any 2:1 mesh with open faces:
+///     V_i (G_std p)_i = Σ_f A·dir·p_f,   p_f = ½(p_i+p_j) at a same-level face,
+///                                        p_f = wF·p_F + wC·p_C at a 2:1 sub-face,
+/// wF = (H/2)/dist = 2/3, wC = (h/2)/dist = 1/3. The scheme only replaces p_C by the tangentially
+/// interpolated p_C* there, in BOTH cells:
+///     Δ_i = invV·A·dir·wC·(p_C* − p_C).
+/// Hence Σ_i V_i (G p)_i = 0 on a periodic box for every p when every face is open, with or without
+/// faces the gate withholds,
+/// and on a mesh without withheld faces G along axis a IS the divergence matrix (buildCfDivDelta)
+/// acting on component a.
+///
+/// That is a statement about THIS operator. At cut rows the solver's G is the ghost gradient, which
+/// replaces grad3 + Δ there. And a coarse cell that counts as regular can still have a few closed
+/// sub-faces (a solid that just touches the seam): grad3 averages over the open ones while Δ keeps
+/// the full-side weight, so a linear p is then not exact (0.076 relative in one of twelve cap
+/// placements; none on the throat meshes).
+///
+/// The price is an O(h) truncation in the cells beside the seam (h = fine width, n the face axis,
+/// t1, t2 the tangential ones): ±h/8·p_nn in both cells, ∓h/16·(p_t1t1 + p_t2t2) in the coarse
+/// cell, ±h/12·p_t1t2 in the fine cells. No shared face value removes the first from both cells
+/// while same-level faces use the two-point average, and in divergence form it is second order in
+/// the solution. Until 2026-12-27 each cell re-weighted its own two sides to centre its gradient,
+/// so the two cells of a sub-face used DIFFERENT face pressures and the box gained momentum. Do not
+/// restore the re-weighting: docs/briefs/seam_momentum_verdict.md.
+///
+/// Gated per FACE like D (docs/amr_cf_flux_gate.md §6.3), never per row or per side: a row-wise
+/// skip would book one half of a shared face value. One scalar CSR per output axis.
 template <unsigned Bits, class RegularFn, class FluidFn>
 inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
                                              const BlockOctree<3, Bits>& t, RegularFn&& regularOk,
@@ -406,55 +427,22 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
       if (!regularOk(i))
         return;
       const unsigned Li = t.level(i);
-      // Per axis/side: open-face count, the side's (uniform) center-to-center distance, and
-      // whether the side has a level mismatch. slot [axis][side], side 0 = +, 1 = −.
-      int cnt[3][2] = {};
-      double sdist[3][2] = {};
-      bool cf[3][2] = {};
-      ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double dist, double alpha) {
-        if (alpha <= 1e-12)
-          return;
-        const int s = (dir > 0) ? 0 : 1;
-        ++cnt[axis][s];
-        sdist[axis][s] = dist;
-        // D and G must be paired FACE BY FACE (docs/amr_cf_flux_gate.md §6.3, §8 point 3): a
-        // face whose value D takes as standard must be one whose gradient G takes as standard, or
-        // the constraint gains a component the gradient cannot see. So the side reweighting is
-        // triggered by a PASSING C/F face, not by any level mismatch.
-        if (ap.levelOf(j) != Li && regularOk(j))  // cfFace(i, j); regularOk(i) by the early-out
-          cf[axis][s] = true;
-      });
-      for (int a = 0; a < 3; ++a) {
-        if (!cf[a][0] && !cf[a][1])
-          continue;  // no level mismatch on this axis: standard ½/½ is centered
-        if (cnt[a][0] == 0 || cnt[a][1] == 0)
-          continue;  // one-sided (closed) axis: leave the standard treatment
-        const double dp = sdist[a][0], dm = sdist[a][1];
-        const double wp = dm / (dp + dm), wm = dp / (dp + dm);
-        auto& row = per[static_cast<std::size_t>(a)][static_cast<std::size_t>(i)];
-        ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double dist, double alpha) {
-          if (axis != a || alpha <= 1e-12)
-            return;
-          const int s = (dir > 0) ? 0 : 1;
-          const double w = (s == 0) ? wp : wm;
-          const double inv = 1.0 / static_cast<double>(cnt[a][s]);
-          const double gsgn = (dir > 0) ? 1.0 : -1.0;  // coefficient of f_j in g
-          // (a) side reweighting of the STANDARD face gradient: (w − ½)·g/cnt.
-          const double rw = (w - 0.5) * inv * gsgn / dist;
-          if (rw != 0.0) {
-            row.push_back({j, rw});
-            row.push_back({i, -rw});
-          }
-          // (b) coarse* substitution inside the C/F face gradients, at the NEW side weight.
-          const unsigned Lj = ap.levelOf(j);  // ghost-safe
-          if (Lj == Li || !regularOk(j))      // cfFace(i, j)
-            return;
-          const Index coarse = (Lj > Li) ? j : i;
-          const Index fine = (Lj > Li) ? i : j;
-          const double ssgn = (Lj > Li) ? gsgn : -gsgn;  // sign of the substituted value in g
-          detail::cfAppendStencil(ap, row, coarse, fine, a, w * inv * ssgn / dist, fluidOk, scheme);
-        });
-      }
+      const double invV = 1.0 / ap.cellVolume(i);
+      ap.forEachFaceFull(i,
+                         [&](Index j, int axis, int dir, double area, double dist, double alpha) {
+                           const unsigned Lj = ap.levelOf(j);  // ghost-safe
+                           // cfFace(i, j); regularOk(i) by the early-out. A closed face carries no
+                           // gradient.
+                           if (alpha <= 1e-12 || Lj == Li || !regularOk(j))
+                             return;
+                           const Index coarse = (Lj > Li) ? j : i;
+                           const Index fine = (Lj > Li) ? i : j;
+                           const double wC = (0.5 * ap.cellWidth(fine, axis)) / dist;
+                           const double scale = invV * area * static_cast<double>(dir) * wC;
+                           detail::cfAppendStencil(
+                               ap, per[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)],
+                               coarse, fine, axis, scale, fluidOk, scheme);
+                         });
     });
   }
   std::array<CfCsr, 3> out;

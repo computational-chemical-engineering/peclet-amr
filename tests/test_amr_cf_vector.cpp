@@ -13,6 +13,7 @@
 //
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <utility>
 #include <vector>
@@ -187,6 +188,75 @@ double gradStd(const Geo& g, const std::vector<double>& f, Index i, int c) {
 
 double orderOf(double prev, double cur, long Nprev, long N) {
   return std::log2(prev / cur) / std::log2(static_cast<double>(N) / Nprev);
+}
+
+// THE SHARED FACE PRESSURE of the quadratic gradient (buildCfGradDelta), on a rough field so that
+// no symmetry can hide an error. Returns {momentum, identity}, both relative:
+//   momentum  |Σ_i V_i (G p)_i| / Σ_i V_i |(G p)_i|   — zero for ANY withheld-face set;
+//   identity  max |(G p)_a − D(p·e_a)| / max |G p|    — G along axis a IS the divergence matrix on
+//             component a, but only without withheld faces (there D takes ½/½ and G ⅔/⅓).
+// `withhold` marks every 7th cell as not regular, which mimics a cut band crossing the seam.
+std::pair<double, double> sharedFacePressure(const Geo& g, bool withhold) {
+  auto all = [](Index) { return true; };
+  auto reg = [&](Index i) { return !withhold || i % 7 != 0; };
+  std::vector<double> p(static_cast<std::size_t>(g.n));
+  std::uint64_t z = 12345;
+  for (auto& v : p) {
+    z = z * 6364136223846793005ull + 1442695040888963407ull;
+    v = static_cast<double>(z >> 40) / 16777216.0 - 0.5;
+  }
+  const auto gd = buildCfGradDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
+  const auto dd = buildCfDivDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
+  double mom = 0, id = 0;
+  for (int a = 0; a < 3; ++a) {
+    std::vector<double> gq(static_cast<std::size_t>(g.n), 0.0), dq;
+    cfApplyHost(gd[static_cast<std::size_t>(a)], p, gq);
+    std::array<std::vector<double>, 3> u;
+    for (auto& v : u)
+      v.assign(static_cast<std::size_t>(g.n), 0.0);
+    u[static_cast<std::size_t>(a)] = p;
+    divStd(g, u, dq);
+    cfApplyCompHost(dd, u, dq);
+    double s = 0, sa = 0, e = 0, m = 0;
+    for (Index i = 0; i < g.n; ++i) {
+      const auto k = static_cast<std::size_t>(i);
+      const double v = gradStd(g, p, i, a) + gq[k];
+      s += g.ap.cellVolume(i) * v;
+      sa += g.ap.cellVolume(i) * std::fabs(v);
+      e = std::max(e, std::fabs(v - dq[k]));
+      m = std::max(m, std::fabs(v));
+    }
+    mom = std::max(mom, std::fabs(s) / sa);
+    id = std::max(id, e / m);
+  }
+  return {mom, id};
+}
+
+// The gate of G is per FACE: a row takes a quadratic correction along axis a only if a 2:1 face it
+// has on that axis passes, i.e. both cells are regular. Returns {rows that must be empty although
+// they have a 2:1 face, rows among them that are not empty}. Momentum cannot see this gate: the sum
+// is zero whichever faces are withheld, as long as both cells take the same decision.
+std::pair<Index, Index> withheldRows(const Geo& g) {
+  auto all = [](Index) { return true; };
+  auto reg = [](Index i) { return i % 7 != 0; };
+  const auto gd = buildCfGradDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
+  Index mustBeEmpty = 0, bad = 0;
+  for (Index i = 0; i < g.n; ++i) {
+    std::array<int, 3> seam{}, pass{};
+    g.ap.forEachFaceFull(i, [&](Index j, int axis, int, double, double, double) {
+      if (g.ap.levelOf(j) == g.t.level(i))
+        return;
+      ++seam[static_cast<std::size_t>(axis)];
+      pass[static_cast<std::size_t>(axis)] += reg(i) && reg(j);
+    });
+    for (std::size_t a = 0; a < 3; ++a)
+      if (seam[a] > 0 && pass[a] == 0) {
+        ++mustBeEmpty;
+        const auto k = static_cast<std::size_t>(i);
+        bad += gd[a].start[k + 1] != gd[a].start[k];
+      }
+  }
+  return {mustBeEmpty, bad};
 }
 
 void run() {
@@ -566,10 +636,27 @@ void run() {
     }
   }
 
-  // Gates: the scheme restores ~2nd order at C/F rows for all three operators; the standard
-  // treatment is measurably lower order there.
+  // (8) one shared face pressure per 2:1 sub-face, isotropic and anisotropic.
+  for (const Vec<3>& aspect : {Vec<3>{1.0, 1.0, 1.0}, Vec<3>{1.0, 0.5, 2.0}}) {
+    const Geo gs = buildGeo(16, aspect);
+    const auto open = sharedFacePressure(gs, false), cut = sharedFacePressure(gs, true);
+    std::printf("  [shared p_f] momentum %.3e, with withheld faces %.3e; G = D_quad to %.3e\n",
+                open.first, cut.first, open.second);
+    PECLET_AMR_CHECK(open.first <= 1e-13);
+    PECLET_AMR_CHECK(cut.first <= 1e-13);
+    PECLET_AMR_CHECK(open.second <= 1e-13);
+    const auto rows = withheldRows(gs);
+    std::printf("  [shared p_f] rows with only withheld 2:1 faces: %lld, not empty: %lld\n",
+                static_cast<long long>(rows.first), static_cast<long long>(rows.second));
+    PECLET_AMR_CHECK(rows.first > 0);
+    PECLET_AMR_CHECK(rows.second == 0);
+  }
+
+  // Gates: the scheme restores ~2nd order at C/F rows for D and L; the standard treatment is
+  // measurably lower order there. G is FIRST order pointwise beside the seam by design: a face
+  // pressure shared by both cells (momentum) cannot be second order in both (buildCfGradDelta).
   PECLET_AMR_CHECK(oDq >= 1.7);
-  PECLET_AMR_CHECK(oGq >= 1.7);
+  PECLET_AMR_CHECK(oGq >= 0.9);
   PECLET_AMR_CHECK(oLq >= 1.7);
   PECLET_AMR_CHECK(oDs <= oDq - 0.5);
   PECLET_AMR_CHECK(oGs <= oGq - 0.5);

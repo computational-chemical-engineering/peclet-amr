@@ -44,6 +44,7 @@ the question it was asked. They are inputs, not descriptions of the code.
 | [briefs/tg_graded_gate_w.md](briefs/tg_graded_gate_w.md) | [amr_pressure_iteration.md](amr_pressure_iteration.md) §14 |
 | [briefs/cf_convective_flux.md](briefs/cf_convective_flux.md) | [amr_cf_convective.md](amr_cf_convective.md) |
 | [briefs/mg_depth_below_root.md](briefs/mg_depth_below_root.md) | [amr_mg_depth.md](amr_mg_depth.md) |
+| [briefs/seam_momentum_derivation.md](briefs/seam_momentum_derivation.md) | [briefs/seam_momentum_verdict.md](briefs/seam_momentum_verdict.md) (an independent check) |
 
 ## History and data
 

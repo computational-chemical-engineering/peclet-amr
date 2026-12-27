@@ -101,7 +101,9 @@ It is **O(dt²)** at fixed mesh — the prediction `amr_pressure_iteration.md` �
 asks for — and it falls by ~6× per mesh doubling at fixed CFL. A leak growing like dt is what would
 have forced building the deferred correction; this one shrinks twice as fast as the time step.
 
-**(4) A 2:1 sub-face is not a worse place for the advecting velocity than an ordinary face.**
+**(4) A 2:1 sub-face is not a worse place for the advecting velocity than an ordinary face.** (Holds at the gated N 16 and 32.
+At N = 128, where Re is 2560 because mu is fixed in cell units, the ratio m1/m2r is 1.05 since the shared face pressure of
+2026-12-27; it was 0.84.)
 m6 = m1/m2r is 0.72, 0.72, 0.76 at N = 16/32/64 — the worst face-velocity error on the mesh is at a
 regular face by a clear margin (it was 0.74 / 0.83 / 1.04 before the B5 seam reconstruction).
 
