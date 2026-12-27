@@ -87,7 +87,7 @@ Checks: >
 
 WarningsAsErrors: ''
 
-HeaderFilterRegex: 'include/peclet/core/.*'
+HeaderFilterRegex: 'include/peclet/amr/.*'
 
 FormatStyle: file
 
