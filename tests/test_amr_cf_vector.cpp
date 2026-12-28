@@ -22,6 +22,7 @@
 #include "peclet/amr/cf_scheme.hpp"
 #include "peclet/amr/poisson.hpp"
 #include "peclet/core/common/types.hpp"
+#include "seam_rules.hpp"
 #include "test_util.hpp"
 
 using namespace peclet::core;
@@ -193,8 +194,10 @@ double orderOf(double prev, double cur, long Nprev, long N) {
 // THE SHARED FACE PRESSURE of the quadratic gradient (buildCfGradDelta), on a rough field so that
 // no symmetry can hide an error. Returns {momentum, identity}, both relative:
 //   momentum  |Σ_i V_i (G p)_i| / Σ_i V_i |(G p)_i|   — zero for ANY withheld-face set;
-//   identity  max |(G p)_a − D(p·e_a)| / max |G p|    — G along axis a IS the divergence matrix on
-//             component a, but only without withheld faces (there D takes ½/½ and G ⅔/⅓).
+//   identity  max |(G p)_a − D'(p·e_a)| / max |G p|   — G along axis a IS the divergence matrix on
+//             component a, D' = D without its seam split (term B, in D and not in G by design,
+//             docs/amr_seam_tangential_split.md; subtracted here by the independent assembly of
+//             seam_rules.hpp), but only without withheld faces (there D takes ½/½ and G ⅔/⅓).
 // `withhold` marks every 7th cell as not regular, which mimics a cut band crossing the seam.
 std::pair<double, double> sharedFacePressure(const Geo& g, bool withhold) {
   auto all = [](Index) { return true; };
@@ -207,6 +210,8 @@ std::pair<double, double> sharedFacePressure(const Geo& g, bool withhold) {
   }
   const auto gd = buildCfGradDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
   const auto dd = buildCfDivDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
+  const seamtest::Mesh mesh = seamtest::meshOf(g.t, std::lround(1.0 / g.h), g.hv);
+  seamtest::Rules with{mesh}, without{mesh, true, false};
   double mom = 0, id = 0;
   for (int a = 0; a < 3; ++a) {
     std::vector<double> gq(static_cast<std::size_t>(g.n), 0.0), dq;
@@ -217,6 +222,17 @@ std::pair<double, double> sharedFacePressure(const Geo& g, bool withhold) {
     u[static_cast<std::size_t>(a)] = p;
     divStd(g, u, dq);
     cfApplyCompHost(dd, u, dq);
+    for (Index i = 0; !withhold && i < g.n; ++i)  // minus term B
+      g.ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double area, double, double) {
+        if (axis != a)
+          return;
+        double split = 0.0;
+        for (const auto& [c, w] : with.delta(i, j, axis, dir))
+          split += w * p[static_cast<std::size_t>(c)];
+        for (const auto& [c, w] : without.delta(i, j, axis, dir))
+          split -= w * p[static_cast<std::size_t>(c)];
+        dq[static_cast<std::size_t>(i)] -= dir * area * split / g.ap.cellVolume(i);
+      });
     double s = 0, sa = 0, e = 0, m = 0;
     for (Index i = 0; i < g.n; ++i) {
       const auto k = static_cast<std::size_t>(i);
@@ -640,8 +656,9 @@ void run() {
   for (const Vec<3>& aspect : {Vec<3>{1.0, 1.0, 1.0}, Vec<3>{1.0, 0.5, 2.0}}) {
     const Geo gs = buildGeo(16, aspect);
     const auto open = sharedFacePressure(gs, false), cut = sharedFacePressure(gs, true);
-    std::printf("  [shared p_f] momentum %.3e, with withheld faces %.3e; G = D_quad to %.3e\n",
-                open.first, cut.first, open.second);
+    std::printf(
+        "  [shared p_f] momentum %.3e, with withheld faces %.3e; G = D_quad - seam split to %.3e\n",
+        open.first, cut.first, open.second);
     PECLET_AMR_CHECK(open.first <= 1e-13);
     PECLET_AMR_CHECK(cut.first <= 1e-13);
     PECLET_AMR_CHECK(open.second <= 1e-13);

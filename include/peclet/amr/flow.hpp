@@ -1739,7 +1739,8 @@ class AmrFlow {
     buildFaceField(geom_, View<const double>(u_[0]), View<const double>(u_[1]),
                    View<const double>(u_[2]), View<const double>(phi_), uf_);
     // 2nd-order C/F face values (setCfScheme), VELOCITY part only: the distance-weighted
-    // {u_fine, coarse*} interpolation on the 2:1 sub-faces. Its divergence IS the constraint's
+    // {u_fine, coarse*} interpolation on the 2:1 sub-faces, and the seam split on the next faces
+    // (cfAppendSeamSplit), so NOT only 2:1 slots move. Its divergence IS the constraint's
     // Δ_cfDiv — measured identical to 8.7e-17 — so the projection has already balanced it and uf
     // stays divergence-free with it in.
     cfApplyComp(cfUfVel_, View<const double>(u_[0]), View<const double>(u_[1]),
@@ -2345,7 +2346,12 @@ class AmrFlow {
   /// One traversal covers all four builders: buildCfLapDelta walks mom_.lap() and the other
   /// three walk pres_, but both are AmrPoisson over the SAME octree with the same resolver and
   /// the same ghost list, their face enumerations visit the identical neighbour set, and
-  /// cfAppendStencil's probe pattern depends only on the C/F pair and the face axis.
+  /// the probe pattern of the stencils depends only on the levels and the face axis.
+  ///
+  /// The seam split (cfAppendSeamSplit) reads around either cell of ANY face, two cells along the
+  /// tangential axes, but only where that cell has a finer neighbour on its far side. That
+  /// neighbour is registered by the face sweep; while it is pending the fixpoint runs another
+  /// round.
   ///
   /// Host-parallel, like the FaceGeom face sweep above: LeafHalo::resolve's miss registration is
   /// mutex-guarded and the miss SET is coord-keyed, so ghost-slot numbering stays canonical
@@ -2354,13 +2360,57 @@ class AmrFlow {
     const Index n = t_->numLeaves();
     hostParFor(n, [&](Index i) {
       const unsigned Li = pres_.levelOf(i);
-      pres_.forEachFaceFull(i, [&](Index j, int axis, int, double, double, double) {
+      pres_.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double) {
         const unsigned Lj = pres_.levelOf(j);
+        if (Lj >= Li)
+          probeSeamSplit(i, axis, dir);
+        if (Li >= Lj)
+          probeSeamSplit(j, axis, -dir);
         if (Lj == Li)
           return;
-        probeCfTangential((Lj > Li) ? j : i, axis);
+        const Index coarse = (Lj > Li) ? j : i;
+        probeCfTangential(coarse, axis);
+        // The four diagonal samples of cfAppendCrossTerm.
+        const int t1 = (axis == 0) ? 1 : 0, t2 = (axis == 2) ? 1 : 2;
+        for (int s1 = -1; s1 <= 1; s1 += 2)
+          for (int s2 = -1; s2 <= 1; s2 += 2) {
+            std::array<long, 3> k{};
+            k[t1] = s1;
+            k[t2] = s2;
+            probeCube(coarse, k);
+          }
       });
     });
+  }
+
+  /// The coordinates of cfSampleCube for the cube that lies `k` widths of `cell` away from it.
+  void probeCube(Index cell, const std::array<long, 3>& k) {
+    const long s = 1L << pres_.levelOf(cell), half = s >> 1;
+    std::array<long, 3> lo = pres_.loOf(cell);
+    for (int d = 0; d < 3; ++d)
+      lo[d] += k[d] * s;
+    for (int oct = 0; oct < (half > 0 ? 8 : 1); ++oct) {
+      std::array<long, 3> q = lo;
+      for (int d = 0; d < 3; ++d)
+        if ((oct >> d) & 1)
+          q[d] += half;
+      (void)pres_.probeSlot(q);
+    }
+  }
+
+  /// Every coordinate cfAppendSeamSplit can probe for the directed face (cell, axis, dir).
+  void probeSeamSplit(Index cell, int axis, int dir) {
+    const Index behind = pres_.periodicNeighbor(cell, axis, -dir);
+    if (behind < 0 || pres_.levelOf(behind) >= pres_.levelOf(cell))
+      return;
+    for (int t = 0; t < 3; ++t)
+      for (long k : {-2L, -1L, 1L, 2L}) {
+        if (t == axis)
+          continue;
+        std::array<long, 3> off{};
+        off[t] = k;
+        probeCube(cell, off);
+      }
   }
 
   /// Every coordinate cfAppendStencil can probe from the coarse cell of one C/F face: the

@@ -525,7 +525,8 @@ class AmrFlow {
       });
     }
     // 2nd-order C/F face values (setCfScheme): distance-weighted average + coarse* substitution
-    // on the 2:1 sub-faces — the advecting flux matches the (quad) divergence constraint.
+    // on the 2:1 sub-faces, and the seam split on the next faces — the advecting flux matches the
+    // (quad) divergence constraint.
     if (cfScheme_ != CfScheme::standard && !cfUf_.vel.start.empty()) {
       cfApplyCompHost(cfUf_.vel, u_, uf_);
       // The φ part is deliberately NOT applied — see the long note in flow.hpp::finishProjection.

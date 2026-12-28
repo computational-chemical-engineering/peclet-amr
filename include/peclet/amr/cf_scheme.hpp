@@ -8,7 +8,8 @@
 // coarseStar substitution AmrPoisson::applyLaplacianQuad uses) for every operator the STEADY
 // solution feels:
 //
-//   D  — the ½/½ face-average divergence constraint      (buildCfDivDelta,  vector → scalar)
+//   D  — the ½/½ face-average divergence constraint      (buildCfDivDelta,  vector → scalar),
+//        with half of the seam's tangential truncation moved to the next face (cfAppendSeamSplit)
 //   G  — the ABC cell gradient (−∇pⁿ predictor + cell correction)  (buildCfGradDelta, scalar → 3)
 //   ∇² — the momentum (velocity) diffusion at regular fluid rows    (buildCfLapDelta,  scalar →
 //   scalar)
@@ -36,13 +37,14 @@
 //
 //     cfFace(i, j) := level(j) != level(i) && regular(i) && regular(j),   regular = fluid && !cut
 //
-// and that ONE predicate drives D, the G substitution and uf alike, through the one emitter
-// cfAppendFaceValueDelta, so that D_std(Δuf) ≡ Δ_cfDiv holds entry by entry on every mesh. A face
-// flux is a single number shared by two cells, so a gate that is a property of a CELL cannot be
-// conservative: the old row gate let the regular cell book the correction in its constraint while
-// the cut cell did not and uf carried it for both — a mass source proportional to the velocity,
-// not to φ, so it did not decay at steady state. Withholding reverts the face to the standard
-// two-point value (the cf=0 scheme), which is an O(h) face value on the set where a level
+// and that ONE predicate drives D, the G substitution and uf alike. The seam split of the
+// neighbouring same-level face has the same gate, regular(i) && regular(j). D and uf share the one
+// emitter cfAppendFaceDelta, so that D_std(Δuf) ≡ Δ_cfDiv holds entry by entry on every mesh. A
+// face flux is a single number shared by two cells, so a gate that is a property of a CELL cannot
+// be conservative: the old row gate let the regular cell book the correction in its constraint
+// while the cut cell did not and uf carried it for both — a mass source proportional to the
+// velocity, not to φ, so it did not decay at steady state. Withholding reverts the face to the
+// standard two-point value (the cf=0 scheme), which is an O(h) face value on the set where a level
 // boundary meets the wall — a curve, i.e. codimension 2, on the production graded meshes.
 // `AmrFlow::numCfCutFaces()` counts that set, so the cost is measured rather than silent.
 //
@@ -92,74 +94,54 @@ struct CfCompCsr {
 
 namespace detail {
 
-/// The value on one tangential side of a coarse cell, as weighted slots; `ok` is false where there
-/// is no usable sample.
-struct CfTangentialSample {
-  Index cell[1 << 3];
-  double w[1 << 3];
-  int n = 0;
-  bool ok = false;
+/// A sample of the field on one cube of level L: the leaf itself, or the volume average of the
+/// 2^3 leaves of level L−1 that cover it (in octant order), a 2nd-order sample of the centre value.
+struct CfSample {
+  std::array<Index, 8> cell{};
+  int n = 0;  ///< 1 or 8 cells, 0 = no sample
+  bool ok() const { return n > 0; }
+  double weight() const { return 1.0 / static_cast<double>(n); }
 };
 
-/// The volume average of the 2^Dim leaves, one level finer than `coarse`, that cover the
-/// coarse-size region across its tangential face (tt, dir).
+/// The sample on the cube of level L with lower corner `lo`. None where the cube lies in a coarser
+/// leaf, where its cover is irregular, where a cell of it is not fluid, or behind a closed domain face,
+/// which has no cell (docs/amr_domain_bc.md §4.1).
+///
+/// The probes go through ap.probeSlot, NOT a hand-wrapped BlockOctree::find, which is what this did
+/// until 2026-09-21. probeSlot wraps in-block coordinates itself and hands out-of-block ones to the
+/// LeafHalo resolver, so a child owned by another rank resolves to its ghost slot. The hand wrap
+/// used the BLOCK period, which is the domain period only single-rank; multi-rank it folded a
+/// neighbour rank's child back into this block and `find` returned a real but unrelated leaf.
+/// Measured cost of that, np = 2 on tests/test_amr_distributed_cf_mpi: 131 % error. Every
+/// coordinate probed here must also be probed in AmrFlow::probeCfScheme.
 template <unsigned Bits, class FluidFn>
-inline CfTangentialSample cfSampleChildren(const AmrPoisson<3, Bits>& ap, Index coarse, int tt,
-                                           int dir, FluidFn&& fluidOk) {
-  // The child probes go through ap.probeSlot — NOT a hand-wrapped BlockOctree::find, which is what
-  // this did until 2026-09-21. probeSlot wraps in-block coords itself and hands out-of-block ones
-  // to the LeafHalo resolver, so a child owned by another rank resolves to its ghost slot. The hand
-  // wrap used the BLOCK period, which is the domain period only single-rank; multi-rank it folded a
-  // neighbour rank's child back into this block and `find` returned a real but unrelated leaf —
-  // either the guard below rejected it and the tangential side dropped silently to the raw coarse
-  // value, or it passed and the stencil read the wrong cell. Measured cost of that, np = 2 on
-  // tests/test_amr_distributed_cf_mpi: 131 % error.
-  CfTangentialSample sm;
-  const unsigned Lc = ap.levelOf(coarse);
-  const long scL = 1L << Lc, shL = scL >> 1;
-  std::array<long, 3> lo = ap.loOf(coarse);
-  lo[tt] += (dir > 0) ? scL : -scL;
-  for (int oct2 = 0; oct2 < (1 << 3); ++oct2) {
+inline CfSample cfSampleCube(const AmrPoisson<3, Bits>& ap, const std::array<long, 3>& lo,
+                             unsigned L, FluidFn&& fluidOk) {
+  CfSample sm;
+  const auto [c, Lc] = ap.probeSlot(lo);
+  if (c < 0 || ap.isDomainGhost(c))
+    return sm;
+  if (Lc == L) {
+    if (fluidOk(c)) {
+      sm.cell[0] = c;
+      sm.n = 1;
+    }
+    return sm;
+  }
+  if (Lc + 1 != L)
+    return sm;
+  const long half = (1L << L) >> 1;
+  for (int oct = 0; oct < 8; ++oct) {
     std::array<long, 3> q = lo;
     for (int d = 0; d < 3; ++d)
-      if ((oct2 >> d) & 1)
-        q[d] += shL;
+      if ((oct >> d) & 1)
+        q[d] += half;
     const auto [ch, Lch] = ap.probeSlot(q);
-    if (ch < 0 || Lch + 1 != Lc || !fluidOk(ch))
-      return CfTangentialSample{};  // irregular cover or solid child: fall back
-    sm.cell[sm.n] = ch;
-    sm.w[sm.n] = 1.0 / static_cast<double>(1 << 3);
-    ++sm.n;
+    if (ch < 0 || ap.isDomainGhost(ch) || Lch + 1 != L || !fluidOk(ch))
+      return sm;
+    sm.cell[static_cast<std::size_t>(oct)] = ch;
   }
-  sm.ok = true;
-  return sm;
-}
-
-/// The tangential sample at the neighbour of `coarse` on side (tt, dir). A same-level neighbour
-/// contributes directly. A FINER neighbour (an island corner/edge: the region across the tangential
-/// face is refined — by 2:1 exactly one level finer) is sampled by the volume average of the 2^Dim
-/// leaves covering the coarse-size region: a 2nd-order sample of the region-center value, so the
-/// corner rows keep the quadratic closure instead of falling back to the raw coarse value (the old
-/// P5b-style skip, which left them locally 1st-order). A COARSER neighbour (or any non-fluid /
-/// irregular cover) still falls back to the skip (robust), as does a closed domain face, which has
-/// no cell behind it (docs/amr_domain_bc.md §4.1).
-template <unsigned Bits, class FluidFn>
-inline CfTangentialSample cfSampleTangential(const AmrPoisson<3, Bits>& ap, Index coarse, int tt,
-                                             int dir, FluidFn&& fluidOk) {
-  CfTangentialSample sm;
-  const unsigned Lc = ap.levelOf(coarse);
-  const Index nb = ap.periodicNeighbor(coarse, tt, dir);
-  if (nb < 0 || ap.isDomainGhost(nb))
-    return sm;
-  const unsigned Lnb = ap.levelOf(nb);
-  if (Lnb + 1 == Lc)
-    return cfSampleChildren(ap, coarse, tt, dir, fluidOk);
-  if (Lnb != Lc || !fluidOk(nb))
-    return sm;
-  sm.cell[0] = nb;
-  sm.w[0] = 1.0;
-  sm.n = 1;
-  sm.ok = true;
+  sm.n = 8;
   return sm;
 }
 
@@ -201,10 +183,22 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     const double dt =
         ((static_cast<double>(bf[tt]) + 0.5 * sf) - (static_cast<double>(bc[tt]) + 0.5 * sc)) *
         ap.h0()[tt];
-    const CfTangentialSample sp = cfSampleTangential(ap, coarse, tt, +1, fluidOk);
-    const CfTangentialSample smi = cfSampleTangential(ap, coarse, tt, -1, fluidOk);
-    const bool okP = sp.ok && ap.faceOpenness(coarse, tt, +1) >= 0.5;
-    const bool okM = smi.ok && ap.faceOpenness(coarse, tt, -1) >= 0.5;
+    // Tangential samples at the coarse cell's ± neighbours. Same-level neighbours contribute
+    // directly. A FINER neighbour (an island corner/edge: the region across the tangential face
+    // is refined — by 2:1 exactly one level finer) is sampled by the volume average of the 2^Dim
+    // leaves covering the coarse-size region, so the corner rows keep the quadratic closure instead
+    // of falling back to the raw coarse value (the old P5b-style skip, which left them locally
+    // 1st-order). A COARSER neighbour (or any non-fluid / irregular cover) still falls back to the
+    // skip (robust).
+    auto sampleTangential = [&](int dir) {
+      std::array<long, 3> lo = bc;
+      lo[tt] += dir * (1L << Lc);
+      return cfSampleCube(ap, lo, Lc, fluidOk);
+    };
+    const CfSample sp = sampleTangential(+1);
+    const CfSample smi = sampleTangential(-1);
+    const bool okP = sp.ok() && ap.faceOpenness(coarse, tt, +1) >= 0.5;
+    const bool okM = smi.ok() && ap.faceOpenness(coarse, tt, -1) >= 0.5;
     if (okP && okM) {
       // Two-sided (the original path, bit-identical): tangential quadratic.
       const double cUp = dt / (2.0 * H) + 0.5 * dt * dt / (H * H);
@@ -212,9 +206,9 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
       const double cUc = -dt * dt / (H * H);
       push(coarse, scale * cUc);
       for (int k2 = 0; k2 < sp.n; ++k2)
-        push(sp.cell[k2], scale * cUp * sp.w[k2]);
+        push(sp.cell[static_cast<std::size_t>(k2)], scale * cUp * sp.weight());
       for (int k2 = 0; k2 < smi.n; ++k2)
-        push(smi.cell[k2], scale * cUm * smi.w[k2]);
+        push(smi.cell[static_cast<std::size_t>(k2)], scale * cUm * smi.weight());
       continue;
     }
     // Wall-aware one-sided fallback (mixed-level cut-band plan §6.1): when exactly one
@@ -223,12 +217,155 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     // falling all the way back to the raw coarse value: O(H²) tangential sample error vs the
     // raw fallback's O(H) offset. Both sides gated ⇒ raw fallback (unchanged).
     if (okP != okM) {
-      const CfTangentialSample& s1 = okP ? sp : smi;
+      const CfSample& s1 = okP ? sp : smi;
       const double sgn = okP ? 1.0 : -1.0;
       push(coarse, -scale * sgn * dt / H);
       for (int k2 = 0; k2 < s1.n; ++k2)
-        push(s1.cell[k2], scale * sgn * (dt / H) * s1.w[k2]);
+        push(s1.cell[static_cast<std::size_t>(k2)], scale * sgn * (dt / H) * s1.weight());
     }
+  }
+}
+
+/// The cross term of the coarse value at the fine cell's tangential position (t1, t2 the two axes
+/// other than `axis`, dt1 and dt2 the offsets of cfAppendStencil), ×`scale`:
+///
+///     u_C* += dt1·dt2·(u_{++} − u_{+−} − u_{−+} + u_{−−}) / (4·H1·H2)
+///
+/// WHY. cfAppendStencil is quadratic along each axis but has no u_{t1t2}. dt1·dt2 has the sign of a
+/// checkerboard over the four sub-faces, D^T has a null vector with that pattern, and D weighs such
+/// a pressure mode with h² only: the missing h² term gave an O(1) pressure error
+/// (docs/amr_seam_tangential_split.md). In the FACE VALUE only (D, uf, G), not in the diffusion
+/// (buildCfLapDelta) and not in the advected value (seam_recon.hpp), which use cfAppendStencil.
+///
+/// The four diagonal samples are taken like the tangential ones. One missing sample: no cross term.
+template <unsigned Bits, class Ent, class FluidFn>
+inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
+                              Index fine, int axis, double scale, FluidFn&& fluidOk,
+                              CfScheme scheme, const Ent& proto = Ent{}) {
+  if (scheme != CfScheme::quadratic)
+    return;
+  const std::array<long, 3> bc = ap.loOf(coarse), bf = ap.loOf(fine);
+  const unsigned Lc = ap.levelOf(coarse);
+  const long sc = 1L << Lc;
+  const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
+  std::array<CfSample, 4> diag;
+  for (int k = 0; k < 4; ++k) {
+    const int s1 = (k & 1) ? 1 : -1, s2 = (k & 2) ? 1 : -1;
+    std::array<long, 3> lo = bc;
+    lo[t1] += s1 * sc;
+    lo[t2] += s2 * sc;
+    CfSample& d = diag[static_cast<std::size_t>(k)];
+    d = cfSampleCube(ap, lo, Lc, fluidOk);
+    if (!d.ok())
+      return;
+  }
+  // dt/H = ±1/4 on each axis: the fine cell is one of the two halves of the coarse one.
+  const double sign = ((bf[t1] > bc[t1]) == (bf[t2] > bc[t2])) ? 1.0 : -1.0;
+  const double w = scale * sign / 64.0;
+  for (int k = 0; k < 4; ++k) {
+    const CfSample& d = diag[static_cast<std::size_t>(k)];
+    Ent e = proto;
+    e.w = ((k == 0 || k == 3) ? w : -w) * d.weight();
+    for (int q = 0; q < d.n; ++q) {
+      e.cell = d.cell[static_cast<std::size_t>(q)];
+      out.push_back(e);
+    }
+  }
+}
+
+/// (u_C* − u_C) of the FACE VALUE at a 2:1 sub-face, ×`scale`: what D, uf and G substitute.
+template <unsigned Bits, class Ent, class FluidFn>
+inline void cfAppendFaceStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
+                                Index fine, int axis, double scale, FluidFn&& fluidOk,
+                                CfScheme scheme, const Ent& proto = Ent{}) {
+  cfAppendStencil(ap, out, coarse, fine, axis, scale, fluidOk, scheme, proto);
+  cfAppendCrossTerm(ap, out, coarse, fine, axis, scale, fluidOk, scheme, proto);
+}
+
+/// The SEAM SPLIT of the directed face (i, axis, dir) with neighbour `j`, ×`scale`: nothing unless
+/// i has a FINER neighbour on the opposite side and j is not finer than i; then
+///
+///     v_f += (c/32)·Σ_t δ_tt v_i,   c = 1/2 (j same level) or 2/3 (j coarser),   v = u_axis.
+///
+/// WHY. A face value samples the velocity at one point, which leaves −w²/24·u_tt per tangential
+/// axis against the face mean (w = face width). w jumps at a seam, so the constraint of the cells
+/// beside it has an O(h) error whose odd-even sum is not zero, and D weighs the odd-even pressure
+/// mode with h² only: an O(1) pressure error. c is the weight that v_f gives to v_i, so by the
+/// null-vector equation of D^T in cell i these terms carry exactly the missing sum: half of the
+/// step goes to the next face. The value changes by O(h²), the order of a face value.
+///
+/// Per tangential axis t the first rule that applies, all samples fluid and every face on the way
+/// with openness ≥ 0.5:
+///   1. v_{i+t} − 2 v_i + v_{i−t}, both at the level of i;
+///   2. v_i − 2 v_{i+e} + v_{i+2e}, e = +t, else e = −t, both at the level of i;
+///   3. rule 1 with the mean of the 8 children for a finer neighbour;
+///   4. nothing.
+///
+/// Velocity only, no pressure in it: NOT a Rhie–Chow term. In D and uf, NOT in G: G keeps its
+/// second order one row away from the seam and the accuracy is the same. The coefficients are
+/// ratios of lengths along one axis each, so they hold for anisotropic cells. The caller gates the
+/// face (both cells regular). docs/amr_seam_tangential_split.md.
+template <unsigned Bits, class Ent, class FluidFn>
+inline void cfAppendSeamSplit(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index i,
+                              int axis, int dir, Index j, double scale, FluidFn&& fluidOk,
+                              CfScheme scheme, const Ent& proto = Ent{}) {
+  if (scheme != CfScheme::quadratic)
+    return;
+  const unsigned L = ap.levelOf(i), Lj = ap.levelOf(j);
+  if (L == 0 || Lj < L)
+    return;
+  const Index behind = ap.periodicNeighbor(i, axis, -dir);
+  if (behind < 0 || ap.levelOf(behind) >= L)
+    return;
+  const double w = scale * ((Lj == L) ? 0.5 : 2.0 / 3.0) / 32.0;
+  const std::array<long, 3> lo = ap.loOf(i);
+  auto push = [&](Index cell, double c) {
+    Ent e = proto;
+    e.cell = cell;
+    e.w = c;
+    out.push_back(e);
+  };
+  auto pushSample = [&](const CfSample& s, double c) {
+    for (int k = 0; k < s.n; ++k)
+      push(s.cell[static_cast<std::size_t>(k)], c * s.weight());
+  };
+  for (int t = 0; t < 3; ++t) {
+    if (t == axis)
+      continue;
+    // The cell or children k widths along t; {} when a gate fails.
+    auto sample = [&](int k) {
+      std::array<long, 3> q = lo;
+      q[t] += k * (1L << L);
+      return cfSampleCube(ap, q, L, fluidOk);
+    };
+    auto neighbour = [&](int e) {
+      return ap.faceOpenness(i, t, e) >= 0.5 ? sample(e) : CfSample{};
+    };
+    const CfSample up = neighbour(+1), dn = neighbour(-1);
+    auto central = [&] {
+      push(i, -2.0 * w);
+      pushSample(up, w);
+      pushSample(dn, w);
+    };
+    if (up.n == 1 && dn.n == 1) {
+      central();
+      continue;
+    }
+    auto oneSided = [&](const CfSample& s1, int e) {
+      if (s1.n != 1 || ap.faceOpenness(s1.cell[0], t, e) < 0.5)
+        return false;
+      const CfSample s2 = sample(2 * e);
+      if (s2.n != 1)
+        return false;
+      push(i, w);
+      push(s1.cell[0], -2.0 * w);
+      push(s2.cell[0], w);
+      return true;
+    };
+    if (oneSided(up, +1) || oneSided(dn, -1))
+      continue;
+    if (up.ok() && dn.ok())
+      central();
   }
 }
 
@@ -242,18 +379,14 @@ struct CompEnt {
   int8_t comp = 0;
 };
 
-/// THE face-value delta for ONE directed 2:1 sub-face, ×`scale` — the single source of truth
-/// shared by the divergence RHS and the advecting face field, so that
-/// `D_std(Δuf) ≡ Δ_cfDiv` holds entry by entry (docs/amr_cf_flux_gate.md §4, rule (I)).
-/// `buildCfDivDelta` calls it with `scale = invV·α·A·dir` (its row coefficient), so its row is
-/// the divergence coefficient times the slot row `buildCfUfDelta` builds with `scale = 1`.
+/// The face-value delta for ONE directed 2:1 sub-face, ×`scale`, without the seam split.
 ///
 ///     wF = (H/2)/dist,  wC = (h/2)/dist          (dist = the face's centre-to-centre distance)
 ///     Δ = scale·[(wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)]
 ///
-/// with `u_C*` the scheme's tangential substitution (cfAppendStencil). Entries are pushed in the
-/// order fine, coarse, stencil — the order both builders used before they shared this code, so an
-/// inert mesh stays bit-identical.
+/// with `u_C*` the scheme's tangential substitution (cfAppendFaceStencil). Entries are pushed in
+/// the order fine, coarse, stencil — the order both builders used before they shared this code, so
+/// an inert mesh stays bit-identical.
 ///
 /// ANISOTROPIC OCTREES (a live bug fixed here as a side effect; docs/amr_cf_flux_gate.md §6.2):
 /// the widths are taken on the FACE NORMAL axis and the distance is `forEachFaceFull`'s `dist`,
@@ -292,7 +425,29 @@ inline void cfAppendFaceValueDelta(const AmrPoisson<3, Bits>& ap, std::vector<En
   eC.w = scale * (wC - 0.5);
   out.push_back(eF);
   out.push_back(eC);
-  cfAppendStencil(ap, out, coarse, fine, axis, scale * wC, fluidOk, scheme, proto);
+  cfAppendFaceStencil(ap, out, coarse, fine, axis, scale * wC, fluidOk, scheme, proto);
+}
+
+/// THE velocity face-value delta of the directed face (i, axis, dir) with neighbour `j`, ×`scale` —
+/// the single source of truth shared by the divergence RHS and the advecting face field, so that
+/// `D_std(Δuf) ≡ Δ_cfDiv` holds entry by entry (docs/amr_cf_flux_gate.md §4, rule (I)).
+/// `buildCfDivDelta` calls it with `scale = invV·α·A·dir` (its row coefficient), so its row is
+/// the divergence coefficient times the slot row `buildCfUfDelta` builds with `scale = 1`.
+///
+/// The 2:1 value where the levels differ, and the seam split of either cell. The entries come in
+/// the same order from both cells of the face (the cell on the − side first), so that both slots of
+/// a face hold the same number to the last bit. The caller gates the face: both cells regular.
+template <unsigned Bits, class Ent, class FluidFn>
+inline void cfAppendFaceDelta(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index i,
+                              Index j, int axis, int dir, double dist, double scale,
+                              FluidFn&& fluidOk, CfScheme scheme, const Ent& proto = Ent{}) {
+  const unsigned Li = ap.levelOf(i), Lj = ap.levelOf(j);
+  if (Li != Lj)
+    cfAppendFaceValueDelta(ap, out, (Lj > Li) ? j : i, (Lj > Li) ? i : j, axis, dist, scale,
+                           fluidOk, scheme, proto);
+  const Index lower = (dir > 0) ? i : j, upper = (dir > 0) ? j : i;
+  cfAppendSeamSplit(ap, out, lower, axis, +1, upper, scale, fluidOk, scheme, proto);
+  cfAppendSeamSplit(ap, out, upper, axis, -1, lower, scale, fluidOk, scheme, proto);
 }
 
 template <class Ent, class Csr>
@@ -359,6 +514,8 @@ inline CfCsr buildCfLapDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree<3,
 /// with u_coarse* the tangential coarse* substitution. Both incident cells use the identical
 /// value (conservative telescoping). Delta emitted per C/F sub-face:
 ///     Δ = scale·[(wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)],  scale = invV·α·A·dir.
+/// A cell beside a seam also changes the value of its face on the far side, which is a same-level
+/// face or, for a level that is one cell thick, the next 2:1 face (cfAppendSeamSplit).
 /// Component-tagged: the substituted value is the face-normal velocity component.
 template <unsigned Bits, class RegularFn, class FluidFn>
 inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree<3, Bits>& t,
@@ -369,21 +526,17 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
     hostParFor(n, [&](Index i) {  // per[i]-disjoint (rung 1)
       if (!regularOk(i))
         return;
-      const unsigned Li = t.level(i);
       const double invV = 1.0 / ap.cellVolume(i);
       ap.forEachFaceFull(
           i, [&](Index j, int axis, int dir, double area, double dist, double alpha) {
-            const unsigned Lj = ap.levelOf(j);  // ghost-safe
-            // cfFace(i, j): regularOk(i) holds by the early-out above.
-            if (Lj == Li || !regularOk(j))
+            // The face gate: regularOk(i) holds by the early-out above.
+            if (!regularOk(j))
               return;
-            const Index coarse = (Lj > Li) ? j : i;
-            const Index fine = (Lj > Li) ? i : j;
             const double scale = invV * alpha * area * static_cast<double>(dir);
             detail::CompEnt proto;
             proto.comp = static_cast<int8_t>(axis);
-            detail::cfAppendFaceValueDelta(ap, per[static_cast<std::size_t>(i)], coarse, fine, axis,
-                                           dist, scale, fluidOk, scheme, proto);
+            detail::cfAppendFaceDelta(ap, per[static_cast<std::size_t>(i)], i, j, axis, dir, dist,
+                                      scale, fluidOk, scheme, proto);
           });
     });
   }
@@ -410,7 +563,7 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
 /// Hence Σ_i V_i (G p)_i = 0 on a periodic box for every p when every face is open, with or without
 /// faces the gate withholds,
 /// and on a mesh without withheld faces G along axis a IS the divergence matrix (buildCfDivDelta)
-/// acting on component a.
+/// acting on component a, without the seam split of that matrix (cfAppendSeamSplit).
 ///
 /// That is a statement about THIS operator. At cut rows the solver's G is the ghost gradient, which
 /// replaces grad3 + Δ there. And a coarse cell that counts as regular can still have a few closed
@@ -420,11 +573,12 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
 ///
 /// The price is an O(h) truncation in the cells beside the seam (h = fine width, n the face axis,
 /// t1, t2 the tangential ones): ±h/8·p_nn in both cells, ∓h/16·(p_t1t1 + p_t2t2) in the coarse
-/// cell, ±h/12·p_t1t2 in the fine cells. No shared face value removes the first from both cells
-/// while same-level faces use the two-point average, and in divergence form it is second order in
-/// the solution. Until 2026-12-27 each cell re-weighted its own two sides to centre its gradient,
-/// so the two cells of a sub-face used DIFFERENT face pressures and the box gained momentum. Do not
-/// restore the re-weighting: docs/briefs/seam_momentum_verdict.md.
+/// cell (and ±h/12·p_t1t2 in the fine cells where cfAppendCrossTerm is withheld). No shared face
+/// value removes the first from both cells while same-level faces use the two-point average, and in
+/// divergence form it is second order in the solution. Until 2026-12-27 each cell re-weighted its
+/// own two sides to centre its gradient, so the two cells of a sub-face used DIFFERENT face
+/// pressures and the box gained momentum. Do not restore the re-weighting:
+/// docs/briefs/seam_momentum_verdict.md.
 ///
 /// Gated per FACE like D (docs/amr_cf_flux_gate.md §6.3), never per row or per side: a row-wise
 /// skip would book one half of a shared face value. One scalar CSR per output axis.
@@ -453,7 +607,7 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
                            const Index fine = (Lj > Li) ? i : j;
                            const double wC = (0.5 * ap.cellWidth(fine, axis)) / dist;
                            const double scale = invV * area * static_cast<double>(dir) * wC;
-                           detail::cfAppendStencil(
+                           detail::cfAppendFaceStencil(
                                ap, per[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)],
                                coarse, fine, axis, scale, fluidOk, scheme);
                          });
@@ -471,8 +625,9 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
 /// {u_fine, u_coarse*} interpolation — the very entries `buildCfDivDelta` books, from the one
 /// emitter, so the advecting flux matches the divergence constraint:
 ///       Δvel = (wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)      [face-normal component]
-/// Both incident slots of a shared sub-face produce the identical value (conservative). Emitted
-/// only on faces the per-FACE gate passes (`cfFace`, above).
+/// A same-level face (or the next 2:1 face) on the far side of a cell beside a seam gets the seam
+/// split (cfAppendSeamSplit), so the overlay is NOT confined to 2:1 slots. Both incident slots of a
+/// face produce the identical value (conservative). Emitted only where both cells are regular.
 ///
 /// THE FACE GRADIENT GETS NO DELTA, and that is rule (I) of docs/amr_cf_flux_gate.md §4, not an
 /// omission: with `uf = F(u*) − Gf φ`, `rhs = D_std F(u*)` and `L = D_std Gf`, the flux property
@@ -522,22 +677,15 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
   // taken serially below, exactly as the single-pass version accumulated it.
   std::vector<std::vector<detail::CompEnt>> velPer(static_cast<std::size_t>(n));
   hostParFor(n, [&](Index i) {
-    const unsigned Li = t.level(i);
     Index slot = slotBase[static_cast<std::size_t>(i)];
     auto& vrow = velPer[static_cast<std::size_t>(i)];
-    ap.forEachFaceFull(i, [&](Index j, int axis, int, double, double dist, double) {
-      const unsigned Lj = ap.levelOf(j);               // ghost-safe
-      if (Lj != Li && regularOk(i) && regularOk(j)) {  // cfFace(i, j); regular ⇒ fluid
-        const Index coarse = (Lj > Li) ? j : i;
-        const Index fine = (Lj > Li) ? i : j;
-        std::vector<detail::CompEnt> ve;
+    ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double dist, double) {
+      if (regularOk(i) && regularOk(j)) {  // the face gate; regular ⇒ fluid
+        const std::size_t before = vrow.size();
         detail::CompEnt proto;
         proto.comp = static_cast<int8_t>(axis);
-        detail::cfAppendFaceValueDelta(ap, ve, coarse, fine, axis, dist, 1.0, fluidOk, scheme,
-                                       proto);
-        for (const auto& e : ve)
-          vrow.push_back(e);
-        d.vel.start[static_cast<std::size_t>(slot) + 1] = static_cast<Index>(ve.size());
+        detail::cfAppendFaceDelta(ap, vrow, i, j, axis, dir, dist, 1.0, fluidOk, scheme, proto);
+        d.vel.start[static_cast<std::size_t>(slot) + 1] = static_cast<Index>(vrow.size() - before);
       }
       ++slot;
     });
