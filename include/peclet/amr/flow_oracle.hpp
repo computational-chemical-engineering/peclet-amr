@@ -237,9 +237,9 @@ class AmrFlow {
       auto fluidOk = [&](Index j) { return mom_.isFluid(j); };
       auto rowRegular = [&](Index i) { return mom_.isFluid(i) && !mom_.isCut(i); };
       cfMom_ = buildCfLapDelta(mom_.lap(), *t_, mu_, rowRegular, fluidOk, cfScheme_);
-      cfDiv_ = buildCfDivDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
       cfGrad_ = buildCfGradDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
       cfUf_ = buildCfUfDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
+      cfDiv_ = buildCfDivDelta(pres_, *t_, cfUf_);
     } else {
       cfMom_ = CfCsr{};
       cfDiv_ = CfCompCsr{};

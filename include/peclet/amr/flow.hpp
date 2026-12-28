@@ -1137,9 +1137,9 @@ class AmrFlow {
       // either, and that face reverts to the standard two-point value. Inert by geometry on any
       // uniform or finest-band mesh (cut cells there have no C/F face); `numCfCutFaces()` counts
       // the sub-faces where it is not.
-      auto divD = buildCfDivDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
       auto gd = buildCfGradDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
       auto ufd = buildCfUfDelta(pres_, *t_, regularOk, fluidOk, cfScheme_);
+      auto divD = buildCfDivDelta(pres_, *t_, ufd);
       // Distributed diagnostic (numCfGhostColumns): how many overlay entries read a GHOST slot.
       // It is the observable that says the seam is actually exercised — a build that silently
       // fell back to the raw coarse value at every block boundary reports zero.

@@ -131,15 +131,15 @@ void divStd(const Geo& g, const std::array<std::vector<double>, 3>& u, std::vect
 // RULE (I) of docs/amr_cf_flux_gate.md §4, measured on the manufactured field with NO solve.
 // The divergence RHS and the advecting face field must carry the SAME per-face value delta, so
 // that D_std(Δuf) ≡ Δ_cfDiv entry by entry — the property that makes uf a conservative flux
-// (D_std uf = rhs − Lφ = the solver residual). Both CSRs come out of the one emitter
-// cfAppendFaceValueDelta, so this is an algebraic identity on ANY mesh and ANY field, and it is
-// the trip-wire for the two builders drifting apart again. Returns {‖D_std(Δuf) − Δ_cfDiv‖₂,
+// (D_std uf = rhs − Lφ = the solver residual). The divergence rows are built from the rows of the
+// face overlay, so this is an algebraic identity on ANY mesh and ANY field, and it is the
+// trip-wire for the two drifting apart again. Returns {‖D_std(Δuf) − Δ_cfDiv‖₂,
 // ‖Δ_cfDiv‖₂}.
 std::pair<double, double> cfFluxIdentity(const Geo& g,
                                          const std::array<std::vector<double>, 3>& u) {
   auto all = [](Index) { return true; };
-  const CfCompCsr dd = buildCfDivDelta(g.ap, g.t, all, all, CfScheme::quadratic);
   const CfUfDelta ufd = buildCfUfDelta(g.ap, g.t, all, all, CfScheme::quadratic);
+  const CfCompCsr dd = buildCfDivDelta(g.ap, g.t, ufd);
   // Δuf on every forEachFaceFull slot (cell-major, the CSR's own row numbering).
   const Index nSlots = static_cast<Index>(ufd.vel.start.size()) - 1;
   std::vector<double> duf(static_cast<std::size_t>(nSlots), 0.0);
@@ -209,7 +209,8 @@ std::pair<double, double> sharedFacePressure(const Geo& g, bool withhold) {
     v = static_cast<double>(z >> 40) / 16777216.0 - 0.5;
   }
   const auto gd = buildCfGradDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
-  const auto dd = buildCfDivDelta(g.ap, g.t, reg, all, CfScheme::quadratic);
+  const auto dd =
+      buildCfDivDelta(g.ap, g.t, buildCfUfDelta(g.ap, g.t, reg, all, CfScheme::quadratic));
   const seamtest::Mesh mesh = seamtest::meshOf(g.t, std::lround(1.0 / g.h), g.hv);
   seamtest::Rules with{mesh}, without{mesh, true, false};
   double mom = 0, id = 0;
@@ -316,7 +317,8 @@ void run() {
     std::vector<double> ds;
     divStd(g, u, ds);
     std::vector<double> dq = ds;
-    CfCompCsr dd = buildCfDivDelta(g.ap, g.t, all, all, CfScheme::quadratic);
+    const CfUfDelta uf = buildCfUfDelta(g.ap, g.t, all, all, CfScheme::quadratic);
+    CfCompCsr dd = buildCfDivDelta(g.ap, g.t, uf);
     cfApplyCompHost(dd, u, dq);
     double eDs = 0, eDq = 0, consQ = 0;
     for (Index i = 0; i < g.n; ++i) {

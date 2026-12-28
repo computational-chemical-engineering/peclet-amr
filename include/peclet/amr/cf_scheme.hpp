@@ -58,7 +58,9 @@
 #ifndef PECLET_AMR_CF_SCHEME_HPP
 #define PECLET_AMR_CF_SCHEME_HPP
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -413,7 +415,7 @@ struct CfFace {
   CfFace reversed() const { return {j, i, axis, -dir, dist}; }
 };
 
-/// The SEAM SPLIT of the directed face `f` = (i, j, axis, dir), ×`scale`: nothing unless
+/// The SEAM SPLIT of the directed face `f` = (i, j, axis, dir): nothing unless
 /// i has a FINER neighbour on the opposite side and j is not finer than i; then
 ///
 ///     v_f += (c/32)·Σ_t δ_tt v_i,   c = 1/2 (j same level) or 2/3 (j coarser),   v = u_axis.
@@ -433,11 +435,11 @@ struct CfFace {
 /// face (both cells regular). docs/amr_seam_tangential_split.md.
 template <unsigned Bits, class Ent, class FluidFn>
 inline void cfAppendSeamSplit(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& sw, CfRow<Ent>& row,
-                              const CfFace& f, double scale, FluidFn&& fluidOk) {
+                              const CfFace& f, FluidFn&& fluidOk) {
   const unsigned L = ap.levelOf(f.i), Lj = ap.levelOf(f.j);
   if (L == 0 || Lj < L || !cfFinerOnSide(ap, sw, f.i, f.axis, -f.dir))
     return;
-  const double w = scale * ((Lj == L) ? 0.5 : 2.0 / 3.0) / 32.0;
+  const double w = ((Lj == L) ? 0.5 : 2.0 / 3.0) / 32.0;
   for (int t = 0; t < 3; ++t)
     if (t != f.axis)
       cfAppendSecondDifference(ap, row, f.i, t, w, fluidOk);
@@ -446,17 +448,35 @@ inline void cfAppendSeamSplit(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& 
 struct ScalarEnt {
   Index cell = 0;
   double w = 0.0;
+  bool sameColumn(const ScalarEnt& o) const { return cell == o.cell; }
 };
 struct CompEnt {
   Index cell = 0;
   double w = 0.0;
   int8_t comp = 0;
+  bool sameColumn(const CompEnt& o) const { return cell == o.cell && comp == o.comp; }
 };
 
-/// The face-value delta for ONE directed 2:1 sub-face, ×`scale`, without the seam split.
+/// Sum the entries of equal column in row[begin, end) into the first of them, and drop the exact
+/// zeros: in a coarse row the cross term cancels over the four sub-faces.
+template <class Ent>
+inline void cfMergeColumns(std::vector<Ent>& row, std::size_t begin = 0) {
+  const auto first = row.begin() + static_cast<std::ptrdiff_t>(begin);
+  auto end = first;
+  for (auto e = first; e != row.end(); ++e) {
+    const auto same = std::find_if(first, end, [&](const Ent& o) { return o.sameColumn(*e); });
+    if (same != end)
+      same->w += e->w;
+    else
+      *end++ = *e;
+  }
+  row.erase(std::remove_if(first, end, [](const Ent& e) { return e.w == 0.0; }), row.end());
+}
+
+/// The face-value delta for ONE directed 2:1 sub-face, without the seam split.
 ///
 ///     wF = (H/2)/dist,  wC = (h/2)/dist          (dist = the face's centre-to-centre distance)
-///     Δ = scale·[(wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)]
+///     Δ = (wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)
 ///
 /// with `u_C*` the scheme's tangential substitution (cfAppendFaceStencil). Entries are pushed in
 /// the order fine, coarse, stencil — the order both builders used before they shared this code, so
@@ -488,35 +508,33 @@ struct CompEnt {
 /// runs (all `extent=[1,1,1]`); an anisotropic recording would have moved in the last digits.
 template <unsigned Bits, class Ent, class FluidFn>
 inline void cfAppendFaceValueDelta(const AmrPoisson<3, Bits>& ap, CfRow<Ent>& row, const CfFace& f,
-                                   double scale, FluidFn&& fluidOk, CfScheme scheme) {
+                                   FluidFn&& fluidOk, CfScheme scheme) {
   const bool jCoarser = ap.levelOf(f.j) > ap.levelOf(f.i);
   const Index coarse = jCoarser ? f.j : f.i, fine = jCoarser ? f.i : f.j;
   const double H = ap.cellWidth(coarse, f.axis), h = ap.cellWidth(fine, f.axis);
   const double wF = (0.5 * H) / f.dist, wC = (0.5 * h) / f.dist;
-  row.cell(fine, scale * (wF - 0.5));
-  row.cell(coarse, scale * (wC - 0.5));
-  cfAppendFaceStencil(ap, row, coarse, fine, f.axis, scale * wC, fluidOk, scheme);
+  row.cell(fine, wF - 0.5);
+  row.cell(coarse, wC - 0.5);
+  cfAppendFaceStencil(ap, row, coarse, fine, f.axis, wC, fluidOk, scheme);
 }
 
-/// THE velocity face-value delta of the directed face `f`, ×`scale` —
-/// the single source of truth shared by the divergence RHS and the advecting face field, so that
-/// `D_std(Δuf) ≡ Δ_cfDiv` holds entry by entry (docs/amr_cf_flux_gate.md §4, rule (I)).
-/// `buildCfDivDelta` calls it with `scale = invV·α·A·dir` (its row coefficient), so its row is
-/// the divergence coefficient times the slot row `buildCfUfDelta` builds with `scale = 1`.
+/// THE velocity face-value delta of the directed face `f` — one row of the uf overlay
+/// (buildCfUfDelta), from which buildCfDivDelta takes the divergence rows as well, so that
+/// `D_std(Δuf) ≡ Δ_cfDiv` holds by construction (docs/amr_cf_flux_gate.md §4, rule (I)).
 ///
 /// The 2:1 value where the levels differ, and the seam split of either cell. The entries come in
 /// the same order from both cells of the face (the cell on the − side first), so that both slots of
 /// a face hold the same number to the last bit. The caller gates the face: both cells regular.
 template <unsigned Bits, class Ent, class FluidFn>
 inline void cfAppendFaceDelta(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& sw, CfRow<Ent>& row,
-                              const CfFace& f, double scale, FluidFn&& fluidOk, CfScheme scheme) {
+                              const CfFace& f, FluidFn&& fluidOk, CfScheme scheme) {
   if (ap.levelOf(f.i) != ap.levelOf(f.j))
-    cfAppendFaceValueDelta(ap, row, f, scale, fluidOk, scheme);
+    cfAppendFaceValueDelta(ap, row, f, fluidOk, scheme);
   if (scheme != CfScheme::quadratic)
     return;
   const CfFace up = (f.dir > 0) ? f : f.reversed();
-  cfAppendSeamSplit(ap, sw, row, up, scale, fluidOk);
-  cfAppendSeamSplit(ap, sw, row, up.reversed(), scale, fluidOk);
+  cfAppendSeamSplit(ap, sw, row, up, fluidOk);
+  cfAppendSeamSplit(ap, sw, row, up.reversed(), fluidOk);
 }
 
 template <class Ent, class Csr>
@@ -571,51 +589,6 @@ inline CfCsr buildCfLapDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree<3,
   });
   CfCsr csr;
   detail::compactCsr(per, csr, n);
-  return csr;
-}
-
-/// (D_scheme − D_std) for the face-average divergence div_i = invV·Σ α·A·dir·(face value).
-/// The standard face value is the pinned ½(u_i+u_j) — at a 2:1 sub-face that average is offset
-/// from the face in the NORMAL direction (fine center at h/2, coarse at H/2 — an O(h) value
-/// error the tangential fix alone cannot remove). The scheme's face value is the
-/// distance-weighted interpolation of the two O(h²)-accurate point values,
-///     v = wF·u_fine + wC·u_coarse*,  wF = (H/2)/d, wC = (h/2)/d, d = (H+h)/2,
-/// with u_coarse* the tangential coarse* substitution. Both incident cells use the identical
-/// value (conservative telescoping). Delta emitted per C/F sub-face:
-///     Δ = scale·[(wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)],  scale = invV·α·A·dir.
-/// A cell beside a seam also changes the value of its face on the far side, which is a same-level
-/// face or, for a level that is one cell thick, the next 2:1 face (cfAppendSeamSplit).
-/// Component-tagged: the substituted value is the face-normal velocity component.
-template <unsigned Bits, class RegularFn, class FluidFn>
-inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree<3, Bits>& t,
-                                 RegularFn&& regularOk, FluidFn&& fluidOk, CfScheme scheme) {
-  const Index n = t.numLeaves();
-  std::vector<std::vector<detail::CompEnt>> per(static_cast<std::size_t>(n));
-  if (scheme != CfScheme::standard) {
-    const detail::CfFaceSweep sw = detail::cfSweepFaces(ap, t);
-    hostParFor(n, [&](Index i) {  // per[i]-disjoint (rung 1)
-      if (!regularOk(i))
-        return;
-      const double invV = 1.0 / ap.cellVolume(i);
-      ap.forEachFaceFull(
-          i, [&](Index j, int axis, int dir, double area, double dist, double alpha) {
-            // The face gate: regularOk(i) holds by the early-out above.
-            if (!regularOk(j))
-              return;
-            const double scale = invV * alpha * area * static_cast<double>(dir);
-            detail::CfRow<detail::CompEnt> row{per[static_cast<std::size_t>(i)],
-                                               {0, 0.0, static_cast<int8_t>(axis)}};
-            detail::cfAppendFaceDelta(ap, sw, row, {i, j, axis, dir, dist}, scale, fluidOk, scheme);
-          });
-    });
-  }
-  CfCompCsr csr;
-  detail::compactCsr(per, csr, n);
-  csr.comp.resize(csr.slot.size());
-  Index k = 0;
-  for (Index i = 0; i < n; ++i)
-    for (const auto& e : per[static_cast<std::size_t>(i)])
-      csr.comp[static_cast<std::size_t>(k++)] = e.comp;
   return csr;
 }
 
@@ -680,6 +653,8 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
                 per[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)], {}};
             detail::cfAppendFaceStencil(ap, row, coarse, fine, axis, scale, fluidOk, scheme);
           });
+      for (auto& rows : per)
+        detail::cfMergeColumns(rows[static_cast<std::size_t>(i)]);
     });
   }
   std::array<CfCsr, 3> out;
@@ -691,8 +666,8 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
 /// (uf_scheme − uf_std) for the div-free FACE field uf_k = ½(u_i+u_j) − (φ₊−φ₋)/d, one delta row
 /// per forEachFaceFull SLOT (cell-major enumeration — the FaceGeom / oracle faceStart CSR order,
 /// identical on both engines). At a 2:1 sub-face the FACE AVERAGE becomes the distance-weighted
-/// {u_fine, u_coarse*} interpolation — the very entries `buildCfDivDelta` books, from the one
-/// emitter, so the advecting flux matches the divergence constraint:
+/// {u_fine, u_coarse*} interpolation — buildCfDivDelta reads its rows from this overlay, so the
+/// advecting flux matches the divergence constraint:
 ///       Δvel = (wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)      [face-normal component]
 /// A same-level face (or the next 2:1 face) on the far side of a cell beside a seam gets the seam
 /// split (cfAppendSeamSplit), so the overlay is NOT confined to 2:1 slots. Both incident slots of a
@@ -712,6 +687,8 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
 /// without giving up MG-PCG.
 struct CfUfDelta {
   CfCompCsr vel;  ///< reads the velocity components, rows = face slots
+  /// The slots of leaf i are [firstSlot[i], firstSlot[i+1]); size n+1.
+  std::vector<Index> firstSlot;
 };
 
 template <unsigned Bits, class RegularFn, class FluidFn>
@@ -723,7 +700,9 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
   // scan (exact under any combination order) reproduces today's serial slot numbering exactly.
   const detail::CfFaceSweep sw = detail::cfSweepFaces(ap, t);
   const std::vector<Index>& slotCnt = sw.numSlots;
-  std::vector<Index> slotBase(static_cast<std::size_t>(n) + 1, 0);
+  CfUfDelta d;
+  std::vector<Index>& slotBase = d.firstSlot;
+  slotBase.assign(static_cast<std::size_t>(n) + 1, 0);
   hostParScan(n, [&](Index i, Index& acc, bool final) {
     if (final)
       slotBase[static_cast<std::size_t>(i)] = acc;
@@ -733,7 +712,6 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
       (n > 0) ? slotBase[static_cast<std::size_t>(n) - 1] + slotCnt[static_cast<std::size_t>(n) - 1]
               : 0;
   slotBase[static_cast<std::size_t>(n)] = nSlots;
-  CfUfDelta d;
   d.vel.start.assign(static_cast<std::size_t>(nSlots) + 1, 0);
   if (scheme == CfScheme::standard)
     return d;
@@ -748,7 +726,8 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
       if (regularOk(i) && regularOk(j)) {  // the face gate; regular ⇒ fluid
         const std::size_t before = vrow.size();
         detail::CfRow<detail::CompEnt> row{vrow, {0, 0.0, static_cast<int8_t>(axis)}};
-        detail::cfAppendFaceDelta(ap, sw, row, {i, j, axis, dir, dist}, 1.0, fluidOk, scheme);
+        detail::cfAppendFaceDelta(ap, sw, row, {i, j, axis, dir, dist}, fluidOk, scheme);
+        detail::cfMergeColumns(vrow, before);
         d.vel.start[static_cast<std::size_t>(slot) + 1] = static_cast<Index>(vrow.size() - before);
       }
       ++slot;
@@ -768,6 +747,49 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
       d.vel.comp.push_back(e.comp);
     }
   return d;
+}
+
+/// (D_scheme − D_std) for the face-average divergence div_i = invV·Σ α·A·dir·(face value).
+/// The standard face value is the pinned ½(u_i+u_j) — at a 2:1 sub-face that average is offset
+/// from the face in the NORMAL direction (fine center at h/2, coarse at H/2 — an O(h) value
+/// error the tangential fix alone cannot remove). The scheme's face value is the
+/// distance-weighted interpolation of the two O(h²)-accurate point values,
+///     v = wF·u_fine + wC·u_coarse*,  wF = (H/2)/d, wC = (h/2)/d, d = (H+h)/2,
+/// with u_coarse* the tangential coarse* substitution. Both incident cells use the identical
+/// value (conservative telescoping). Delta emitted per C/F sub-face:
+///     Δ = scale·[(wF−½)·u_F + (wC−½)·u_C + wC·(u_C* − u_C)],  scale = invV·α·A·dir,
+/// i.e. scale times the row of that face in the uf overlay, which is where it is read from.
+/// A cell beside a seam also changes the value of its face on the far side, which is a same-level
+/// face or, for a level that is one cell thick, the next 2:1 face (cfAppendSeamSplit).
+/// Component-tagged: the substituted value is the face-normal velocity component.
+template <unsigned Bits>
+inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree<3, Bits>& t,
+                                 const CfUfDelta& uf) {
+  const Index n = t.numLeaves();
+  const CfCompCsr& v = uf.vel;
+  std::vector<std::vector<detail::CompEnt>> per(static_cast<std::size_t>(n));
+  hostParFor(n, [&](Index i) {  // per[i]-disjoint (rung 1)
+    const auto ki = static_cast<std::size_t>(i);
+    auto slot = static_cast<std::size_t>(uf.firstSlot[ki]);
+    if (v.start[slot] == v.start[static_cast<std::size_t>(uf.firstSlot[ki + 1])])
+      return;  // no face of i carries a delta
+    const double invV = 1.0 / ap.cellVolume(i);
+    ap.forEachFaceFull(i, [&](Index, int, int dir, double area, double, double alpha) {
+      const double scale = invV * alpha * area * static_cast<double>(dir);
+      for (auto k = static_cast<std::size_t>(v.start[slot]);
+           k < static_cast<std::size_t>(v.start[slot + 1]); ++k)
+        per[ki].push_back({v.slot[k], scale * v.coef[k], v.comp[k]});
+      ++slot;
+    });
+    detail::cfMergeColumns(per[ki]);
+  });
+  CfCompCsr csr;
+  detail::compactCsr(per, csr, n);
+  csr.comp.reserve(csr.slot.size());
+  for (const auto& row : per)
+    for (const auto& e : row)
+      csr.comp.push_back(e.comp);
+  return csr;
 }
 
 /// The C/F CENSUS (docs/amr_cf_flux_gate.md §6.5): how many OWNED `forEachFaceFull` slots `(i, j)`

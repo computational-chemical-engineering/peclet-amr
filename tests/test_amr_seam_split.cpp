@@ -57,8 +57,8 @@ Mesh makeMesh(long N, Split&& split, Vec<3> aspect = Vec<3>{1.0, 1.0, 1.0}) {
 std::array<double, 2> compare(const Mesh& m, Rules& R) {
   auto reg = [&](Index i) { return m.regular[static_cast<std::size_t>(i)] != 0; };
   auto flu = [&](Index i) { return m.fluid[static_cast<std::size_t>(i)] != 0; };
-  const CfCompCsr D = buildCfDivDelta(m.ap, m.t, reg, flu, CfScheme::quadratic);
   const CfUfDelta U = buildCfUfDelta(m.ap, m.t, reg, flu, CfScheme::quadratic);
+  const CfCompCsr D = buildCfDivDelta(m.ap, m.t, U);
   std::array<double, 2> err{};
   std::size_t slot = 0;
   auto largest = [](const Row& r, double& e) {
@@ -241,7 +241,8 @@ std::array<double, 2> oddEven(const Mesh& m, bool today) {
                          });
   if (!today) {
     std::vector<double> q(n, 0.0);
-    cfApplyCompHost(buildCfDivDelta(m.ap, m.t, all, all, CfScheme::quadratic), u, q);
+    const CfUfDelta uf = buildCfUfDelta(m.ap, m.t, all, all, CfScheme::quadratic);
+    cfApplyCompHost(buildCfDivDelta(m.ap, m.t, uf), u, q);
     for (std::size_t i = 0; i < n; ++i)
       d[i] += q[i] * m.ap.cellVolume(static_cast<Index>(i));
   }

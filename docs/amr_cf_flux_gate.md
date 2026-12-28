@@ -250,7 +250,8 @@ each push today, in today's order and with today's association of the scale:
 
 - `buildCfDivDelta` calls it with `scale = invV·α·A·dir` (its row coefficient); `buildCfUfDelta`
   with `scale = 1`. Then `Δ_cfDiv[i] = Σ_{faces of i} (invV·α·A·dir) · Δuf[slot]` entry by entry —
-  (I)'s first clause by construction.
+  (I)'s first clause by construction. (Since 2026-12-28 `buildCfDivDelta` reads the finished rows of
+  the uf overlay instead of calling the emitter; same identity, one build.)
 - **Bit-identity on isotropic meshes.** Today's row builder uses `cellWidth(coarse)` (axis 0)
   and `d = 0.5·(H+h)`; the face builder uses `dist`. `cellWidth` is `h0·2^L` (exact power-of-two
   scaling, `poisson.hpp:255–261`), and `dist = 0.5·(2^Lc + 2^Lf)·h0[axis]`
