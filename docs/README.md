@@ -15,6 +15,7 @@ is the code; these notes say *why* it behaves that way, and what was measured.
 | [amr_mg_depth.md](amr_mg_depth.md) | **The pressure multigrid below the root brick** (ROADMAP C1): a lifted root, the lockstep distributed ladder, the replicated-tail stage, the agglomerated `GraphAMG`-PCG bottom, `predict_hierarchy` and the `Flow.diagnostics` read-outs. §11 carries the measured answers to its open questions (§11.4: the bottom extent stays 4; §11.10: how to read an iteration count). |
 | [amr_cf_convective.md](amr_cf_convective.md) | **The convective flux at a 2:1 seam** (ROADMAP B5): the upwind-side seam reconstruction with level-aware probes, `Flow.diagnostics.set_seam_reconstruction`, and why what remains is intrinsic (§12, as built and measured). |
 | [amr_cf_flux_gate.md](amr_cf_flux_gate.md) | The C/F face-value delta gated per FACE through one emitter (ROADMAP A7), so `uf` is a conservative flux at every 2:1 sub-face; `Flow.diagnostics.num_cf_cut_faces`. |
+| [amr_seam_tangential_split.md](amr_seam_tangential_split.md) | **The pressure error beside a 2:1 seam**: the cross term of the coarse value and the half of the tangential truncation that moves to the next face (`cfAppendCrossTerm`, `cfAppendSeamSplit`), why the constraint needs them, and the known limits with solids. |
 
 ## Validation — what was measured against an exact answer or another code
 
