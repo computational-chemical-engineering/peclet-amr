@@ -141,6 +141,13 @@ Python: `packaging/amr_init.py` is the package `__init__`, `packaging/_amr.pyi` 
 with `PYTHONPATH=build_q python -m nanobind.stubgen -m peclet.amr._amr -o packaging/_amr.pyi` after
 changing a binding.
 
+## Code health: run the ratchet before you commit source
+`git fetch && .codehealth/ratchet.sh` (one line; exit 0 = pass). On the files your change touches it fails on a new
+very large ("brain") function, a new file smell, or a rise of the code-health debt in any zone. Repair it in the
+same change (split into named stages; in a kernel move the body whole, never reorder arithmetic). Never suppress,
+never re-baseline, never edit `.codehealth/config.toml` to pass. An exception is an entry in
+`.codehealth/exceptions.toml` in the same change, with its reason and who approved it. Details: `.codehealth/README.md`.
+
 ## Architecture
 
 Header-only under `include/peclet/amr/` (namespace `peclet::amr`; `common.hpp` carries one
