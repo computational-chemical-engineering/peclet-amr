@@ -92,6 +92,27 @@ struct GhostOverlayRef {
   float& wm_n1(int s) const { return g.wm_n1[static_cast<std::size_t>(s)]; }
   float& wm_n2(int s) const { return g.wm_n2[static_cast<std::size_t>(s)]; }
 };
+
+/// Extend the chains of a row, known at ±1, to ±2, and say whether the whole reach is made of cells
+/// of level `level`. A domain ghost is none: the face of the first one goes into `domainFace` (if
+/// asked for, and still negative).
+template <unsigned Bits>
+inline bool ghostReachIsRegular(const AmrPoisson<3, Bits>& pres, Index (&chain)[3][5],
+                                unsigned level, int* domainFace) {
+  bool regular = true;
+  for (int a = 0; a < 3; ++a) {
+    chain[a][4] = chain[a][3] >= 0 ? pres.periodicNeighbor(chain[a][3], a, +1) : chain[a][3];
+    chain[a][0] = chain[a][1] >= 0 ? pres.periodicNeighbor(chain[a][1], a, -1) : chain[a][1];
+    for (const Index c : chain[a]) {
+      const bool sameLevel = c >= 0 && pres.levelOf(c) == level;
+      const int face = sameLevel ? pres.domainFaceOf(c) : -1;
+      regular = regular && sameLevel && face < 0;
+      if (face >= 0 && domainFace && *domainFace < 0)
+        *domainFace = face;
+    }
+  }
+  return regular;
+}
 }  // namespace detail
 
 /// Build the overlay from the octree + the cell-centered SDF samples (AmrCutCell::sdfCRaw —
@@ -135,21 +156,7 @@ inline GhostOverlay buildGhostOverlay(const BlockOctree<3, Bits>& t,
     if (clean)
       continue;
     // Non-clean ⇒ cut band ⇒ the finest-band contract must hold: the whole ±2 reach same-level.
-    const unsigned Li = t.level(i);
-    bool bad = false;
-    for (int a = 0; a < 3; ++a) {
-      chain[a][4] = chain[a][3] >= 0 ? pres.periodicNeighbor(chain[a][3], a, +1) : chain[a][3];
-      chain[a][0] = chain[a][1] >= 0 ? pres.periodicNeighbor(chain[a][1], a, -1) : chain[a][1];
-      for (int q = 0; q < 5; ++q)
-        if (chain[a][q] < 0 || pres.levelOf(chain[a][q]) != Li) {
-          bad = true;
-        } else if (const int f = pres.domainFaceOf(chain[a][q]); f >= 0) {
-          bad = true;
-          if (domainFace && *domainFace < 0)
-            *domainFace = f;
-        }
-    }
-    if (bad) {
+    if (!detail::ghostReachIsRegular(pres, chain, t.level(i), domainFace)) {
       if (!bandViolation)
         throw std::runtime_error(
             "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "

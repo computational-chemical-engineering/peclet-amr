@@ -546,47 +546,24 @@ class Flow : public Releasable {
     const std::size_t m = centers.shape(0);
     if (radii.ndim() != 1 || (radii.shape(0) != m && radii.shape(0) != 1))
       throw std::runtime_error("set_solid_spheres: radii must be (M,) or (1,)");
-    std::vector<double> cx(m), cy(m), cz(m), rr(m);
+    Spheres b{std::vector<double>(m), std::vector<double>(m), std::vector<double>(m),
+              std::vector<double>(m)};
     const double* cp = centers.data();
     const double* rp = radii.data();
     const bool oneR = radii.shape(0) == 1;
     for (std::size_t i = 0; i < m; ++i) {
-      cx[i] = cp[3 * i];
-      cy[i] = cp[3 * i + 1];
-      cz[i] = cp[3 * i + 2];
-      rr[i] = oneR ? rp[0] : rp[i];
+      b.x[i] = cp[3 * i];
+      b.y[i] = cp[3 * i + 1];
+      b.z[i] = cp[3 * i + 2];
+      b.r[i] = oneR ? rp[0] : rp[i];
     }
-    // The query wraps all three axes or none. With closed and periodic axes mixed, ask for none
-    // and add the images along the periodic ones as spheres of their own.
-    const bool wrap[3] = {periodic && flow_.axisPeriodic(0), periodic && flow_.axisPeriodic(1),
-                          periodic && flow_.axisPeriodic(2)};
-    const bool wrapAll = wrap[0] && wrap[1] && wrap[2];
-    if (!wrapAll && (wrap[0] || wrap[1] || wrap[2])) {
-      std::vector<double>* c[3] = {&cx, &cy, &cz};
-      for (int d = 0; d < 3; ++d) {
-        if (!wrap[d])
-          continue;
-        const double L = extent_[d];
-        const std::size_t k = rr.size();
-        for (std::size_t i = 0; i < k; ++i)  // a centre inside the box keeps its bits
-          (*c[d])[i] -= L * std::floor(((*c[d])[i] - origin_[d]) / L);
-        for (const double shift : {-L, L})
-          for (std::size_t i = 0; i < k; ++i) {
-            const double x[3] = {cx[i], cy[i], cz[i]};
-            const double r = rr[i];
-            cx.push_back(x[0] + (d == 0 ? shift : 0.0));
-            cy.push_back(x[1] + (d == 1 ? shift : 0.0));
-            cz.push_back(x[2] + (d == 2 ? shift : 0.0));
-            rr.push_back(r);
-          }
-      }
-    }
+    const bool wrapAll = periodic && wrapSpheres(b);
     // Layer 2-for-core (suite/docs/archive/AMR_GEOMETRY_SETUP_REQUIREMENTS.md): the per-query
     // brute-force scan over all M spheres — measured 1.18 us/eval at M=180, 94% of the whole
     // setSolid — is retired for the candidate-grid + equal-radius query. BIT-IDENTICAL to the old
     // callback (value, not just sign) by construction and by the geom_scene_query ctest; the
     // templated setSolid inlines the query, so there is no std::function indirection left either.
-    geom::SphereBedQuery q(std::move(cx), std::move(cy), std::move(cz), std::move(rr),
+    geom::SphereBedQuery q(std::move(b.x), std::move(b.y), std::move(b.z), std::move(b.r),
                            Vec<3>{origin_[0], origin_[1], origin_[2]},
                            Vec<3>{extent_[0], extent_[1], extent_[2]}, wrapAll);
     flow_.setSolid(q);
@@ -652,6 +629,40 @@ class Flow : public Releasable {
   amr::AmrFlow<>& engine() { return flow_; }
 
  private:
+  /// Centres and radii of a sphere bed.
+  struct Spheres {
+    std::vector<double> x, y, z, r;
+  };
+  /// Whether the sphere query wraps, for a bed asked to be periodic: it wraps all three axes or
+  /// none. With closed and periodic axes mixed it must not, and the images along the periodic axes
+  /// are added to `b` as spheres of their own.
+  bool wrapSpheres(Spheres& b) const {
+    const bool wrap[3] = {flow_.axisPeriodic(0), flow_.axisPeriodic(1), flow_.axisPeriodic(2)};
+    if (wrap[0] && wrap[1] && wrap[2])
+      return true;
+    for (int d = 0; d < 3; ++d)
+      if (wrap[d])
+        addSphereImages(b, d);
+    return false;
+  }
+  /// Bring the centres into the box along axis `d` and add their two periodic images there.
+  void addSphereImages(Spheres& b, int d) const {
+    std::vector<double>& c = d == 0 ? b.x : d == 1 ? b.y : b.z;
+    const double L = extent_[d];
+    const std::size_t k = b.r.size();
+    for (std::size_t i = 0; i < k; ++i)  // a centre inside the box keeps its bits
+      c[i] -= L * std::floor((c[i] - origin_[d]) / L);
+    for (const double shift : {-L, L})
+      for (std::size_t i = 0; i < k; ++i) {
+        const double x[3] = {b.x[i], b.y[i], b.z[i]};
+        const double r = b.r[i];
+        b.x.push_back(x[0] + (d == 0 ? shift : 0.0));
+        b.y.push_back(x[1] + (d == 1 ? shift : 0.0));
+        b.z.push_back(x[2] + (d == 2 ? shift : 0.0));
+        b.r.push_back(r);
+      }
+  }
+
   amr::AmrFlow<> flow_;  // the canonical device (Kokkos) AMR flow
   Index n_;
   std::array<double, 3> extent_{0.0, 0.0, 0.0};  // world box size (min-image for set_solid_spheres)

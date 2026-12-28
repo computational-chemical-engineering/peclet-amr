@@ -92,6 +92,77 @@ struct CfCompCsr {
 
 namespace detail {
 
+/// The value on one tangential side of a coarse cell, as weighted slots; `ok` is false where there
+/// is no usable sample.
+struct CfTangentialSample {
+  Index cell[1 << 3];
+  double w[1 << 3];
+  int n = 0;
+  bool ok = false;
+};
+
+/// The volume average of the 2^Dim leaves, one level finer than `coarse`, that cover the
+/// coarse-size region across its tangential face (tt, dir).
+template <unsigned Bits, class FluidFn>
+inline CfTangentialSample cfSampleChildren(const AmrPoisson<3, Bits>& ap, Index coarse, int tt,
+                                           int dir, FluidFn&& fluidOk) {
+  // The child probes go through ap.probeSlot — NOT a hand-wrapped BlockOctree::find, which is what
+  // this did until 2026-09-21. probeSlot wraps in-block coords itself and hands out-of-block ones
+  // to the LeafHalo resolver, so a child owned by another rank resolves to its ghost slot. The hand
+  // wrap used the BLOCK period, which is the domain period only single-rank; multi-rank it folded a
+  // neighbour rank's child back into this block and `find` returned a real but unrelated leaf —
+  // either the guard below rejected it and the tangential side dropped silently to the raw coarse
+  // value, or it passed and the stencil read the wrong cell. Measured cost of that, np = 2 on
+  // tests/test_amr_distributed_cf_mpi: 131 % error.
+  CfTangentialSample sm;
+  const unsigned Lc = ap.levelOf(coarse);
+  const long scL = 1L << Lc, shL = scL >> 1;
+  std::array<long, 3> lo = ap.loOf(coarse);
+  lo[tt] += (dir > 0) ? scL : -scL;
+  for (int oct2 = 0; oct2 < (1 << 3); ++oct2) {
+    std::array<long, 3> q = lo;
+    for (int d = 0; d < 3; ++d)
+      if ((oct2 >> d) & 1)
+        q[d] += shL;
+    const auto [ch, Lch] = ap.probeSlot(q);
+    if (ch < 0 || Lch + 1 != Lc || !fluidOk(ch))
+      return CfTangentialSample{};  // irregular cover or solid child: fall back
+    sm.cell[sm.n] = ch;
+    sm.w[sm.n] = 1.0 / static_cast<double>(1 << 3);
+    ++sm.n;
+  }
+  sm.ok = true;
+  return sm;
+}
+
+/// The tangential sample at the neighbour of `coarse` on side (tt, dir). A same-level neighbour
+/// contributes directly. A FINER neighbour (an island corner/edge: the region across the tangential
+/// face is refined — by 2:1 exactly one level finer) is sampled by the volume average of the 2^Dim
+/// leaves covering the coarse-size region: a 2nd-order sample of the region-center value, so the
+/// corner rows keep the quadratic closure instead of falling back to the raw coarse value (the old
+/// P5b-style skip, which left them locally 1st-order). A COARSER neighbour (or any non-fluid /
+/// irregular cover) still falls back to the skip (robust), as does a closed domain face, which has
+/// no cell behind it (docs/amr_domain_bc.md §4.1).
+template <unsigned Bits, class FluidFn>
+inline CfTangentialSample cfSampleTangential(const AmrPoisson<3, Bits>& ap, Index coarse, int tt,
+                                             int dir, FluidFn&& fluidOk) {
+  CfTangentialSample sm;
+  const unsigned Lc = ap.levelOf(coarse);
+  const Index nb = ap.periodicNeighbor(coarse, tt, dir);
+  if (nb < 0 || ap.isDomainGhost(nb))
+    return sm;
+  const unsigned Lnb = ap.levelOf(nb);
+  if (Lnb + 1 == Lc)
+    return cfSampleChildren(ap, coarse, tt, dir, fluidOk);
+  if (Lnb != Lc || !fluidOk(nb))
+    return sm;
+  sm.cell[0] = nb;
+  sm.w[0] = 1.0;
+  sm.n = 1;
+  sm.ok = true;
+  return sm;
+}
+
 /// Append the scheme's (coarse* − coarse_raw) substitution stencil for ONE directed C/F sub-face
 /// to `out`, scaled. `coarse` is interpolated at `fine`'s tangential position across the face
 /// normal `axis`. CfScheme::standard appends nothing (no substitution). CfScheme::quadratic is
@@ -130,65 +201,8 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     const double dt =
         ((static_cast<double>(bf[tt]) + 0.5 * sf) - (static_cast<double>(bc[tt]) + 0.5 * sc)) *
         ap.h0()[tt];
-    // Tangential samples at the coarse cell's ± neighbours. Same-level neighbours contribute
-    // directly. A FINER neighbour (an island corner/edge: the region across the tangential face
-    // is refined — by 2:1 exactly one level finer) is sampled by the volume average of the 2^Dim
-    // leaves covering the coarse-size region: a 2nd-order sample of the region-center value, so
-    // the corner rows keep the quadratic closure instead of falling back to the raw coarse value
-    // (the old P5b-style skip, which left them locally 1st-order). A COARSER neighbour (or any
-    // non-fluid / irregular cover) still falls back to the skip (robust).
-    struct Samp {
-      Index cell[1 << 3];
-      double w[1 << 3];
-      int n = 0;
-      bool ok = false;
-    };
-    auto sampleTangential = [&](int dir) {
-      Samp sm;
-      const Index nb = ap.periodicNeighbor(coarse, tt, dir);
-      if (nb < 0 || ap.isDomainGhost(nb))
-        return sm;  // no cell on this side: a closed domain face (docs/amr_domain_bc.md §4.1)
-      const unsigned Lnb = ap.levelOf(nb);
-      if (Lnb == Lc) {
-        if (!fluidOk(nb))
-          return sm;
-        sm.cell[0] = nb;
-        sm.w[0] = 1.0;
-        sm.n = 1;
-        sm.ok = true;
-        return sm;
-      }
-      if (Lnb + 1 != Lc)
-        return sm;  // coarser neighbour: keep the fallback
-      // Finer neighbour: enumerate the 2^Dim children covering the coarse-size region. The child
-      // probes go through ap.probeSlot — NOT a hand-wrapped BlockOctree::find, which is what this
-      // did until 2026-09-21. probeSlot wraps in-block coords itself and hands out-of-block ones
-      // to the LeafHalo resolver, so a child owned by another rank resolves to its ghost slot.
-      // The hand wrap used the BLOCK period, which is the domain period only single-rank;
-      // multi-rank it folded a neighbour rank's child back into this block and `find` returned a
-      // real but unrelated leaf — either the guard below rejected it and the tangential side
-      // dropped silently to the raw coarse value, or it passed and the stencil read the wrong
-      // cell. Measured cost of that, np = 2 on tests/test_amr_distributed_cf_mpi: 131 % error.
-      const long scL = 1L << Lc, shL = scL >> 1;
-      std::array<long, 3> lo = bc;
-      lo[tt] += (dir > 0) ? scL : -scL;
-      for (int oct2 = 0; oct2 < (1 << 3); ++oct2) {
-        std::array<long, 3> q = lo;
-        for (int d = 0; d < 3; ++d)
-          if ((oct2 >> d) & 1)
-            q[d] += shL;
-        const auto [ch, Lch] = ap.probeSlot(q);
-        if (ch < 0 || Lch + 1 != Lc || !fluidOk(ch))
-          return Samp{};  // irregular cover or solid child: fall back
-        sm.cell[sm.n] = ch;
-        sm.w[sm.n] = 1.0 / static_cast<double>(1 << 3);
-        ++sm.n;
-      }
-      sm.ok = true;
-      return sm;
-    };
-    const Samp sp = sampleTangential(+1);
-    const Samp smi = sampleTangential(-1);
+    const CfTangentialSample sp = cfSampleTangential(ap, coarse, tt, +1, fluidOk);
+    const CfTangentialSample smi = cfSampleTangential(ap, coarse, tt, -1, fluidOk);
     const bool okP = sp.ok && ap.faceOpenness(coarse, tt, +1) >= 0.5;
     const bool okM = smi.ok && ap.faceOpenness(coarse, tt, -1) >= 0.5;
     if (okP && okM) {
@@ -209,7 +223,7 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     // falling all the way back to the raw coarse value: O(H²) tangential sample error vs the
     // raw fallback's O(H) offset. Both sides gated ⇒ raw fallback (unchanged).
     if (okP != okM) {
-      const Samp& s1 = okP ? sp : smi;
+      const CfTangentialSample& s1 = okP ? sp : smi;
       const double sgn = okP ? 1.0 : -1.0;
       push(coarse, -scale * sgn * dt / H);
       for (int k2 = 0; k2 < s1.n; ++k2)

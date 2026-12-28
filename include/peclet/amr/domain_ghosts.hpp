@@ -69,6 +69,32 @@ inline std::string domainFaceName(int face) {
   return std::string(face % 2 ? "+" : "-") + "xyz"[face / 2];
 }
 
+/// Refuse a ghost projection whose closures reach a closed domain face (docs/amr_domain_bc.md
+/// §4.6); `what` reads "<part of the scheme> reaches".
+[[noreturn]] inline void throwGhostAtDomainFace(const std::string& what, int face) {
+  throw std::runtime_error("amr ghost projection: " + what + " domain face '" +
+                           domainFaceName(face) +
+                           "'; keep the solid clear of it or use set_ghost_projection(False)");
+}
+
+/// Reflect a world point that lies outside the box on a closed axis back into it.
+struct DomainReflect {
+  std::array<bool, 3> closed{};
+  Vec<3> lo{}, hi{};
+
+  Vec<3> operator()(Vec<3> x) const {
+    for (int d = 0; d < 3; ++d) {
+      if (!closed[static_cast<std::size_t>(d)])
+        continue;
+      if (x[d] < lo[d])
+        x[d] = 2.0 * lo[d] - x[d];
+      else if (x[d] > hi[d])
+        x[d] = 2.0 * hi[d] - x[d];
+    }
+    return x;
+  }
+};
+
 /// The type and the prescribed velocity of each domain face, in the order −x, +x, −y, +y, −z, +z.
 struct DomainConditions {
   std::array<DomainBcType, 6> type{};  // all periodic
@@ -88,6 +114,31 @@ struct DomainConditions {
                                                                               : DomainFace::Neumann;
     return f;
   }
+  /// Whether both faces normal to axis `d` are periodic.
+  bool axisPeriodic(int d) const {
+    return type[static_cast<std::size_t>(2 * d)] == DomainBcType::Periodic &&
+           type[static_cast<std::size_t>(2 * d + 1)] == DomainBcType::Periodic;
+  }
+  /// The quoted name of the first closed face, for messages. One must be closed.
+  std::string firstClosedFace() const {
+    int f = 0;
+    while (type[static_cast<std::size_t>(f)] == DomainBcType::Periodic)
+      ++f;
+    return "'" + domainFaceName(f) + "'";
+  }
+  /// The reflection at the closed faces of the box of octree `t`.
+  template <unsigned Bits>
+  DomainReflect reflection(const BlockOctree<3, Bits>& t, const Vec<3>& origin,
+                           const Vec<3>& h0) const {
+    DomainReflect r;
+    for (int d = 0; d < 3; ++d) {
+      r.closed[static_cast<std::size_t>(d)] =
+          type[static_cast<std::size_t>(2 * d)] != DomainBcType::Periodic;
+      r.lo[d] = origin[d];
+      r.hi[d] = origin[d] + static_cast<double>(t.brick()[d] * (Index(1) << t.lmax())) * h0[d];
+    }
+    return r;
+  }
   /// @throws std::runtime_error if one face of an axis is periodic and the other is not.
   void requirePairs() const {
     for (int a = 0; a < 3; ++a) {
@@ -106,24 +157,6 @@ struct DomainConditions {
 struct DomainMirror {
   Index cell = -1;
   int face = -1;
-};
-
-/// Reflect a world point that lies outside the box on a closed axis back into it.
-struct DomainReflect {
-  std::array<bool, 3> closed{};
-  Vec<3> lo{}, hi{};
-
-  Vec<3> operator()(Vec<3> x) const {
-    for (int d = 0; d < 3; ++d) {
-      if (!closed[static_cast<std::size_t>(d)])
-        continue;
-      if (x[d] < lo[d])
-        x[d] = 2.0 * lo[d] - x[d];
-      else if (x[d] > hi[d])
-        x[d] = 2.0 * hi[d] - x[d];
-    }
-    return x;
-  }
 };
 
 /// The ghost slots behind the closed domain faces, numbered [n, n + size()) after the leaves
@@ -173,18 +206,8 @@ class DomainGhosts {
         if (!closed_[static_cast<std::size_t>(a)])
           continue;
         const long lo = static_cast<long>(b[0][a]), E = ext_[static_cast<std::size_t>(a)];
-        if (f % 2 ? lo + s != E : lo != 0)
-          continue;
-        if (s == E)
-          throw std::runtime_error("amr domain BC: only one leaf between faces '" +
-                                   domainFaceName(2 * a) + "' and '" + domainFaceName(2 * a + 1) +
-                                   "'; a closed axis needs at least two");
-        std::array<Coord, 3> q = b[0];
-        q[static_cast<std::size_t>(a)] = static_cast<Coord>(f % 2 ? lo - 1 : lo + s);
-        const Index in = t.find(q);
-        add(Slot{{i, f}, t.level(in) == t.level(i) ? in : Index(-1), 1});
-        if (!slotOf_.count(key(in, f)))
-          add(Slot{{in, f}, -1, 2});
+        if (f % 2 ? lo + s == E : lo == 0)
+          addLeafFace(i, f, b[0], s);
       }
     }
   }
@@ -204,12 +227,12 @@ class DomainGhosts {
       long& x = p[static_cast<std::size_t>(d)];
       if (!closed_[static_cast<std::size_t>(d)]) {
         x = ((x % E) + E) % E;
-      } else if (x < 0 || x >= E) {
+      } else if (!inside(x, E)) {
         if (face >= 0)
           return -1;
         face = 2 * d + (x < 0 ? 0 : 1);
         x = x < 0 ? -1 - x : 2 * E - 1 - x;
-        if (x < 0 || x >= E)
+        if (!inside(x, E))
           return -1;
       }
     }
@@ -238,8 +261,24 @@ class DomainGhosts {
   }
 
  private:
+  static bool inside(long x, long extent) { return x >= 0 && x < extent; }
   static std::uint64_t key(Index m, int face) {
     return static_cast<std::uint64_t>(m) * 6u + static_cast<std::uint64_t>(face);
+  }
+  /// The two slots of leaf `i` (lower corner `lo`, width `s`) behind the closed face `f` it
+  /// touches.
+  void addLeafFace(Index i, int f, const std::array<Coord, 3>& lo, long s) {
+    const auto a = static_cast<std::size_t>(f / 2);
+    if (s == ext_[a])
+      throw std::runtime_error(
+          "amr domain BC: only one leaf between faces '" + domainFaceName(f - f % 2) + "' and '" +
+          domainFaceName(f - f % 2 + 1) + "'; a closed axis needs at least two");
+    std::array<Coord, 3> q = lo;
+    q[a] = static_cast<Coord>(f % 2 ? static_cast<long>(lo[a]) - 1 : static_cast<long>(lo[a]) + s);
+    const Index in = t_->find(q);
+    add(Slot{{i, f}, t_->level(in) == t_->level(i) ? in : Index(-1), 1});
+    if (!slotOf_.count(key(in, f)))
+      add(Slot{{in, f}, -1, 2});
   }
   void add(const Slot& s) {
     slotOf_.emplace(key(s.mirror.cell, s.mirror.face), t_->numLeaves() + size());

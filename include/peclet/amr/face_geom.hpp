@@ -4,6 +4,9 @@
 // (facegeom_assembly.hpp) and the flow driver (flow.hpp) can both name the type without a
 // circular include (flow.hpp consumes the assembler, the assembler produces a FaceGeom).
 //
+// It also holds the serial host builder, `buildFaceGeom`: the oracle of that assembler, and the
+// builder of record where the cells have ghost slots.
+//
 // Per (sub)face (matching AmrPoisson::forEachFaceFull, 2:1 sub-faces): neighbour, axis, dir, α·area
 // (divergence weight), raw area (advection flux), face-normal distance, openness α (gradient gate),
 // and the two SOU upstream-probe leaves. Per cell: 1/V and a fluid flag. Plus, since ROADMAP
@@ -14,7 +17,10 @@
 #ifndef PECLET_AMR_FACE_GEOM_HPP
 #define PECLET_AMR_FACE_GEOM_HPP
 
+#include <vector>
+
 #include "peclet/amr/common.hpp"
+#include "peclet/amr/poisson.hpp"
 #include "peclet/core/common/types.hpp"
 #include "peclet/core/common/view.hpp"
 
@@ -88,6 +94,60 @@ inline SeamView makeSeamView(const FaceGeom& g, bool on) {
   sv.recDist = g.recDist;
   sv.recW = g.recW;
   return sv;
+}
+
+/// Build FaceGeom from a built AmrPoisson (openness set) + a fluid predicate.
+template <int Dim, unsigned Bits, class FluidFn>
+FaceGeom buildFaceGeom(const AmrPoisson<Dim, Bits>& ap, FluidFn&& isFluid) {
+  const Index n = ap.octree().numLeaves();
+  std::vector<Index> start(static_cast<std::size_t>(n) + 1, 0);
+  for (Index i = 0; i < n; ++i) {
+    Index cnt = 0;
+    ap.forEachFaceFull(i, [&](Index, int, int, double, double, double) { ++cnt; });
+    start[static_cast<std::size_t>(i) + 1] = start[static_cast<std::size_t>(i)] + cnt;
+  }
+  const Index nf = start[static_cast<std::size_t>(n)];
+  std::vector<Index> nbr(static_cast<std::size_t>(nf));
+  std::vector<int> axis(static_cast<std::size_t>(nf)), dir(static_cast<std::size_t>(nf));
+  std::vector<double> aArea(static_cast<std::size_t>(nf)), rArea(static_cast<std::size_t>(nf)),
+      dist(static_cast<std::size_t>(nf)), alpha(static_cast<std::size_t>(nf));
+  std::vector<Index> upupI(static_cast<std::size_t>(nf)), upupJ(static_cast<std::size_t>(nf));
+  std::vector<double> invVol(static_cast<std::size_t>(n));
+  std::vector<char> fluid(static_cast<std::size_t>(n));
+  for (Index i = 0; i < n; ++i) {
+    invVol[static_cast<std::size_t>(i)] = 1.0 / ap.cellVolume(i);
+    fluid[static_cast<std::size_t>(i)] = isFluid(i) ? 1 : 0;
+    Index k = start[static_cast<std::size_t>(i)];
+    ap.forEachFaceFull(i, [&](Index j, int ax, int dr, double area, double d, double al) {
+      nbr[static_cast<std::size_t>(k)] = j;
+      axis[static_cast<std::size_t>(k)] = ax;
+      dir[static_cast<std::size_t>(k)] = dr;
+      aArea[static_cast<std::size_t>(k)] = al * area;
+      rArea[static_cast<std::size_t>(k)] = area;
+      dist[static_cast<std::size_t>(k)] = d;
+      alpha[static_cast<std::size_t>(k)] = al;
+      // SOU upstream-of-upwind probes (point neighbour one cell further upstream): if i is the
+      // upwind cell the upstream is across i's −dir face; if j is upwind, across j's +dir face.
+      upupI[static_cast<std::size_t>(k)] = ap.periodicNeighbor(i, ax, -dr);
+      upupJ[static_cast<std::size_t>(k)] = ap.periodicNeighbor(j, ax, dr);
+      ++k;
+    });
+  }
+  FaceGeom g;
+  g.n = n;
+  g.start = toDevice(start, "fg_start");
+  g.nbr = toDevice(nbr, "fg_nbr");
+  g.axis = toDevice(axis, "fg_axis");
+  g.dir = toDevice(dir, "fg_dir");
+  g.alphaArea = toDevice(aArea, "fg_aarea");
+  g.rawArea = toDevice(rArea, "fg_rarea");
+  g.dist = toDevice(dist, "fg_dist");
+  g.alpha = toDevice(alpha, "fg_alpha");
+  g.upupI = toDevice(upupI, "fg_upupi");
+  g.upupJ = toDevice(upupJ, "fg_upupj");
+  g.invVol = toDevice(invVol, "fg_invvol");
+  g.fluid = toDevice(fluid, "fg_fluid");
+  return g;
 }
 
 }  // namespace peclet::amr

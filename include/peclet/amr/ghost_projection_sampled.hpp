@@ -482,6 +482,16 @@ struct GpsCloud {
   bool discovery;
   std::atomic<int>& domainFace;  ///< GhostOverlaySampled::domainFace, set by any leaf's cloud
 
+  /// Record a closed domain face that the box [qlo, qhi] of finest cells reaches past.
+  void noteClosedFaces(const long (&qlo)[3], const long (&qhi)[3]) const {
+    for (int d = 0; d < 3; ++d) {
+      if (pres.closedDomainFace(2 * d) && qlo[d] + fr.shiftG[d] < 0)
+        domainFace = 2 * d;
+      if (pres.closedDomainFace(2 * d + 1) && qhi[d] + fr.shiftG[d] >= fr.gfine[d])
+        domainFace = 2 * d + 1;
+    }
+  }
+
   // The order key: the Morton code of the slot's GLOBAL lo corner. `loOf` serves local leaves and
   // ghosts alike (a ghost's lo IS its owner's, in this block's frame), so the key of a leaf is the
   // same number on every rank that can see it — which is what makes the cloud's accumulation order
@@ -507,11 +517,8 @@ struct GpsCloud {
     for (int d = 0; d < 3; ++d) {
       qlo[d] = static_cast<long>(std::floor((p[d] - origin[d] - rho[d]) / h0[d])) - fr.shiftG[d];
       qhi[d] = static_cast<long>(std::floor((p[d] - origin[d] + rho[d]) / h0[d])) - fr.shiftG[d];
-      if (pres.closedDomainFace(2 * d) && qlo[d] + fr.shiftG[d] < 0)
-        domainFace = 2 * d;
-      if (pres.closedDomainFace(2 * d + 1) && qhi[d] + fr.shiftG[d] >= fr.gfine[d])
-        domainFace = 2 * d + 1;
     }
+    noteClosedFaces(qlo, qhi);
     std::vector<Index> slots;
     detail::forEachCoveringSlot(
         pres, qlo, qhi, [&](const std::array<long, 3>& q) { return fr.wrapLocal(q); },

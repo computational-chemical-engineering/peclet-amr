@@ -219,26 +219,8 @@ class AmrCutCell {
       for (int k = 0; k < 6; ++k)
         nb_[static_cast<std::size_t>(i) * 6 + k] = neighbor(i, k);
     });
-    // Ghost metadata (distributed): the SAME world SdfFn sampled at the ghost cell centre in
-    // the GLOBAL frame — bit-identical to the owner's Pass-1 sample of that leaf, so the
-    // ξ-classifications (and hence the CSR coefficients) agree across ranks exactly.
-    for (Index g = 0; g < ng; ++g) {
-      if (const Index m =
-              ghostMirror_.empty() ? -1 : ghostMirror_[static_cast<std::size_t>(g)].cell;
-          m >= 0) {
-        sdfC_[static_cast<std::size_t>(n + g)] = sdfC_[static_cast<std::size_t>(m)];
-        fluid_[static_cast<std::size_t>(n + g)] = fluid_[static_cast<std::size_t>(m)];
-        continue;
-      }
-      const auto& lo = ghostLo_[static_cast<std::size_t>(g)];
-      const double s = static_cast<double>(1L << ghostLv_[static_cast<std::size_t>(g)]);
-      Vec<3> c{};
-      for (int d = 0; d < 3; ++d)
-        c[d] = origin_[d] + (static_cast<double>(lo[d] + frameShift_[d]) + 0.5 * s) * h0_[d];
-      const double sc = sdfFn(c);
-      sdfC_[static_cast<std::size_t>(n + g)] = sc;
-      fluid_[static_cast<std::size_t>(n + g)] = sc > 0.0;
-    }
+    for (Index g = 0; g < ng; ++g)
+      fillGhostMetadata(sdfFn, g);
 
     // Pass 2: build per-leaf stencil.
     // Phase 3: the diagonal is 2*(beta_x + beta_y + beta_z), parenthesised as ONE sum so a cubic
@@ -308,6 +290,24 @@ class AmrCutCell {
     std::vector<Index> start;  ///< CSR row offsets, size n+1
     std::vector<Index> nbr;    ///< neighbour leaf per off-diagonal, size nnz
     std::vector<double> coef;  ///< off-diagonal coefficient, size nnz
+
+    /// This operator without the columns of ghost slots (>= n).
+    Assembled withoutGhostColumns() const {
+      Assembled out;
+      const auto n = static_cast<Index>(diag.size());
+      out.diag = diag;
+      out.start.assign(1, 0);
+      for (std::size_t i = 0; i < diag.size(); ++i) {
+        for (auto k = static_cast<std::size_t>(start[i]);
+             k < static_cast<std::size_t>(start[i + 1]); ++k)
+          if (nbr[k] < n) {
+            out.nbr.push_back(nbr[k]);
+            out.coef.push_back(coef[k]);
+          }
+        out.start.push_back(static_cast<Index>(out.nbr.size()));
+      }
+      return out;
+    }
   };
   /// `scaleAdvByRscale` (default false ⇒ reproduces applyOp/gaussSeidel exactly, for the matvec
   /// test): when true, the implicit-FOU advection is multiplied by the cut-cell D_rescale row
@@ -729,6 +729,28 @@ class AmrCutCell {
   }
 
  private:
+  /// SDF sample and fluid flag of ghost slot `g`. Distributed: the SAME world SdfFn sampled at the
+  /// ghost cell centre in the GLOBAL frame — bit-identical to the owner's Pass-1 sample of that
+  /// leaf, so the ξ-classifications (and hence the CSR coefficients) agree across ranks exactly. A
+  /// domain ghost copies its mirror cell.
+  template <class SdfFn>
+  void fillGhostMetadata(SdfFn& sdfFn, Index g) {
+    const auto slot = static_cast<std::size_t>(numLeaves() + g);
+    const Index m = ghostMirror_.empty() ? -1 : ghostMirror_[static_cast<std::size_t>(g)].cell;
+    if (m >= 0) {
+      sdfC_[slot] = sdfC_[static_cast<std::size_t>(m)];
+      fluid_[slot] = fluid_[static_cast<std::size_t>(m)];
+      return;
+    }
+    const auto& lo = ghostLo_[static_cast<std::size_t>(g)];
+    const double s = static_cast<double>(1L << ghostLv_[static_cast<std::size_t>(g)]);
+    Vec<3> c{};
+    for (int d = 0; d < 3; ++d)
+      c[d] = origin_[d] + (static_cast<double>(lo[d] + frameShift_[d]) + 0.5 * s) * h0_[d];
+    const double sc = sdfFn(c);
+    sdfC_[slot] = sc;
+    fluid_[slot] = sc > 0.0;
+  }
   Vec<3> cellCenter(Index i) const {
     auto b = t_->bounds(i);
     double s = static_cast<double>(Index(1) << t_->level(i));

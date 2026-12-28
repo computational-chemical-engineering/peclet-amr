@@ -248,39 +248,47 @@ void setBodyForce(F& f, double fx, double fy, double fz) {
   finiteEach("set_body_force", "f", {fx, fy, fz}, "force/length^3");
   f.set_body_force(fx, fy, fz);
 }
+/// '-x' .. '+z' to the face index 0..5.
+inline int domainFaceIndex(const std::string& who, const std::string& face) {
+  for (int k = 0; k < 6; ++k)
+    if (amr::domainFaceName(k) == face)
+      return k;
+  throw std::invalid_argument(who +
+                              ": face must be one of '-x', '+x', '-y', '+y', "
+                              "'-z', '+z', got '" +
+                              face + "'");
+}
+/// The type string of a domain face; `at` starts the message.
+inline amr::DomainBcType domainBcType(const std::string& at, const std::string& type) {
+  using T = amr::DomainBcType;
+  if (type == "periodic")
+    return T::Periodic;
+  if (type == "wall")
+    return T::Wall;
+  if (type == "inflow")
+    return T::Inflow;
+  if (type == "slip")
+    return T::Slip;
+  if (type == "outflow" || type == "pressure")
+    throw std::invalid_argument(at + "type '" + type + "' is not available yet");
+  throw std::invalid_argument(at +
+                              "type must be one of 'periodic', 'wall', 'inflow', 'slip', "
+                              "got '" +
+                              type + "'");
+}
 /// Face and type strings; what each type may carry (docs/amr_domain_bc.md §4.3). The geometric
 /// conditions (paired periodic faces, flux balance) need every face and are checked in set_solid.
 template <class F>
 void setDomainBc(F& f, const std::string& face, const std::string& type,
                  const std::array<double, 3>& velocity, double pressure) {
-  using T = amr::DomainBcType;
   constexpr const char* kWho = "set_domain_bc";
-  int k = 0;
-  while (k < 6 && amr::domainFaceName(k) != face)
-    ++k;
-  if (k == 6)
-    throw std::invalid_argument(std::string(kWho) +
-                                ": face must be one of '-x', '+x', '-y', '+y', "
-                                "'-z', '+z', got '" +
-                                face + "'");
+  const int k = domainFaceIndex(kWho, face);
   const std::string at = std::string(kWho) + ": face '" + face + "': ";
-  if (type == "outflow" || type == "pressure")
-    throw std::invalid_argument(at + "type '" + type + "' is not available yet");
-  T t = T::Periodic;
-  if (type == "wall")
-    t = T::Wall;
-  else if (type == "inflow")
-    t = T::Inflow;
-  else if (type == "slip")
-    t = T::Slip;
-  else if (type != "periodic")
-    throw std::invalid_argument(at +
-                                "type must be one of 'periodic', 'wall', 'inflow', 'slip', "
-                                "got '" +
-                                type + "'");
+  const amr::DomainBcType t = domainBcType(at, type);
   finiteEach(kWho, "velocity", velocity, "length/time");
   finite(kWho, "pressure", pressure, "force/length^2");
-  if (t != T::Inflow && (velocity[0] != 0.0 || velocity[1] != 0.0 || velocity[2] != 0.0))
+  if (t != amr::DomainBcType::Inflow &&
+      (velocity[0] != 0.0 || velocity[1] != 0.0 || velocity[2] != 0.0))
     throw std::invalid_argument(at + "type '" + type + "' takes no velocity; use 'inflow'");
   if (pressure != 0.0)
     throw std::invalid_argument(at + "type '" + type + "' takes no pressure");

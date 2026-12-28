@@ -145,28 +145,17 @@ class AmrPoisson {
   /// negative slot (that, or kPending/kNone during the distributed discovery fixpoint) carries
   /// level 0; callers skip those entries.
   std::pair<Index, unsigned> probeSlot(const std::array<long, Dim>& p) const {
-    bool in = true;
-    for (int d = 0; d < Dim; ++d)
-      if (p[d] < 0 || p[d] >= static_cast<long>(fineExt_[d])) {
-        in = false;
-        break;
-      }
+    const bool in = inBlock(p);
+    if (!in && extResolve_) {
+      const Index s = extResolve_(p);
+      return {s, s >= 0 ? levelOf(s) : 0u};
+    }
     std::array<Coord, Dim> q{};
-    if (!in) {
-      if (extResolve_) {
-        const Index s = extResolve_(p);
-        return {s, s >= 0 ? levelOf(s) : 0u};
-      }
-      for (int d = 0; d < Dim; ++d) {
-        const long e = static_cast<long>(fineExt_[d]);
-        if ((p[d] < 0 || p[d] >= e) && faces_.at(d, p[d] < 0 ? -1 : +1) != DomainFace::Periodic)
-          return {Index(-1), 0u};
-        q[d] = static_cast<Coord>(((p[d] % e) + e) % e);
-      }
-    } else {
+    if (!in && !wrapPeriodic(p, q))
+      return {Index(-1), 0u};
+    if (in)
       for (int d = 0; d < Dim; ++d)
         q[d] = static_cast<Coord>(p[d]);
-    }
     const Index j = t_->find(M::encode(q).code());
     return {j, j >= 0 ? t_->level(j) : 0u};
   }
@@ -227,18 +216,12 @@ class AmrPoisson {
         lo[d] = static_cast<long>(b[0][d]);
       fillRow(i, lo, 1L << t_->level(i));
     });
-    for (Index g = 0; g < ng; ++g) {  // ghost α rows
-      if (isDomainGhost(n + g)) {
-        const DomainMirror& m = ghostMirror_[static_cast<std::size_t>(g)];
-        for (int axis = 0; axis < Dim; ++axis)
-          for (int dir = -1; dir <= 1; dir += 2)
-            alpha_[static_cast<std::size_t>(n + g) * kFaces + faceIndex(axis, dir)] =
-                faceOpenness(m.cell, axis, axis == m.face / 2 ? -dir : dir);
-        continue;
-      }
-      fillRow(n + g, ghostLo_[static_cast<std::size_t>(g)],
-              1L << ghostLv_[static_cast<std::size_t>(g)]);
-    }
+    for (Index g = 0; g < ng; ++g)  // ghost α rows
+      if (isDomainGhost(n + g))
+        mirrorOpenness(g);
+      else
+        fillRow(n + g, ghostLo_[static_cast<std::size_t>(g)],
+                1L << ghostLv_[static_cast<std::size_t>(g)]);
   }
 
   Index numLeaves() const { return t_->numLeaves(); }
@@ -658,6 +641,31 @@ class AmrPoisson {
   const Vec<Dim>& origin() const { return origin_; }
 
  private:
+  bool inBlock(const std::array<long, Dim>& p) const {
+    for (int d = 0; d < Dim; ++d)
+      if (p[d] < 0 || p[d] >= static_cast<long>(fineExt_[d]))
+        return false;
+    return true;
+  }
+  /// `q` = the in-block image of the probe `p` under the periodic wrap; false if `p` lies behind a
+  /// domain face that is not periodic.
+  bool wrapPeriodic(const std::array<long, Dim>& p, std::array<Coord, Dim>& q) const {
+    for (int d = 0; d < Dim; ++d) {
+      const long e = static_cast<long>(fineExt_[d]);
+      if ((p[d] < 0 || p[d] >= e) && faces_.at(d, p[d] < 0 ? -1 : +1) != DomainFace::Periodic)
+        return false;
+      q[d] = static_cast<Coord>(((p[d] % e) + e) % e);
+    }
+    return true;
+  }
+  /// The openness row of domain ghost `g`: that of its mirror cell, reflected at the face.
+  void mirrorOpenness(Index g) {
+    const DomainMirror& m = ghostMirror_[static_cast<std::size_t>(g)];
+    for (int axis = 0; axis < Dim; ++axis)
+      for (int dir = -1; dir <= 1; dir += 2)
+        alpha_[static_cast<std::size_t>(numLeaves() + g) * kFaces + faceIndex(axis, dir)] =
+            faceOpenness(m.cell, axis, axis == m.face / 2 ? -dir : dir);
+  }
   /// `acc` plus the flux through leaf `i`'s Dirichlet walls (u = 0 at half a cell). A cell without
   /// such a wall returns `acc` itself, so periodic results keep every bit.
   double addWallFlux(Index i, double ui, double acc) const {

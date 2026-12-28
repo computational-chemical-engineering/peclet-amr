@@ -11,6 +11,7 @@
 #include <Kokkos_Core.hpp>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "peclet/amr/common.hpp"
@@ -18,6 +19,7 @@
 #include "peclet/amr/domain_ghosts.hpp"
 #include "peclet/amr/face_geom.hpp"
 #include "peclet/amr/fluid_parts.hpp"
+#include "peclet/amr/momentum.hpp"
 #include "peclet/amr/poisson.hpp"
 #include "peclet/core/common/view.hpp"
 
@@ -320,6 +322,169 @@ class DomainInflow {
     return s;
   }
   std::vector<std::array<double, 6>> area_;  // open inflow area per part and face
+};
+
+/// The domain faces of one flow: the conditions asked for, the ghost slots behind the closed faces,
+/// and what the step does with them. While every face is periodic (`active()` is false) the calls
+/// of the step do nothing.
+template <unsigned Bits>
+class DomainBoundary {
+ public:
+  using Assembled = typename AmrCutCell<Bits>::Assembled;
+
+  // ---- conditions ------------------------------------------------------------------------------
+  const DomainConditions& conditions() const { return bc_; }
+  /// Set the condition of `face`. `built` says that the operators exist: the type is folded into
+  /// them, so then only the velocity may change.
+  /// @throws std::runtime_error if it would change a type with `built`.
+  void setCondition(int face, DomainBcType type, const Vec<3>& velocity, bool built) {
+    const auto f = static_cast<std::size_t>(face);
+    if (built && bc_.type[f] != type)
+      throw std::runtime_error("amr domain BC: face '" + domainFaceName(face) +
+                               "' cannot change its type after set_solid; only its velocity can");
+    bc_.type[f] = type;
+    bc_.velocity[f] = velocity;
+    stale_ = true;
+  }
+  /// The pressure rule at wall and inflow faces, "linear" or "copy" (AmrFlow::setWallPressure).
+  /// @throws std::runtime_error on any other string.
+  void setWallPressure(const std::string& rule) {
+    if (rule != "linear" && rule != "copy")
+      throw std::runtime_error("amr::AmrFlow::setWallPressure: expected 'linear' or 'copy'");
+    linearPressure_ = rule == "linear";
+  }
+  /// Refuse what closed faces do not support (docs/amr_domain_bc.md §4.9).
+  void requireSupport(bool distributed, bool staircaseMG) const {
+    bc_.requirePairs();
+    if (distributed)
+      throw std::runtime_error("amr domain BC: face " + bc_.firstClosedFace() +
+                               " is not periodic; a Flow on a DistributedOctree is periodic only");
+    if (staircaseMG)
+      throw std::runtime_error(
+          "amr domain BC: face " + bc_.firstClosedFace() +
+          " is not periodic; the staircase velocity multigrid is periodic only");
+  }
+
+  // ---- setup, in call order --------------------------------------------------------------------
+  /// Whether some domain face is closed and its ghosts are registered.
+  bool active() const { return ghosts_.active(); }
+  /// Number of ghost slots.
+  Index size() const { return ghosts_.size(); }
+
+  /// Register the ghosts, if a face is closed, and point both geometry builders at them. The
+  /// operators see a closed face as an ordinary face towards a ghost slot; only the pressure
+  /// multigrid, which has no ghosts, gets the face types (`DomainConditions::pressureFaces`).
+  void install(const BlockOctree<3, Bits>& t, AmrCutCell<Bits>& mom, AmrPoisson<3, Bits>& pres) {
+    ghosts_.clear();
+    if (bc_.allPeriodic())
+      return;
+    ghosts_.build(t, bc_);
+    std::vector<std::array<long, 3>> lo;
+    std::vector<unsigned> lv;
+    std::vector<DomainMirror> mirror;
+    ghosts_.metadata(lo, lv, mirror);
+    auto resolve = [g = &ghosts_](const std::array<long, 3>& p) { return g->resolve(p); };
+    mom.setResolver(resolve);
+    mom.setGhosts(lo, lv, mirror);
+    pres.setResolver(resolve);
+    pres.setGhosts(std::move(lo), std::move(lv), std::move(mirror));
+  }
+
+  /// The momentum operator without its ghost columns; what they contribute is kept here
+  /// (`diagonal`, `foldRhs`). `A` itself when no face is closed.
+  Assembled foldMomentum(Assembled A) {
+    if (!active())
+      return A;
+    auto folded = foldDomainMomentum<Bits>(A, ghosts_, bc_, static_cast<Index>(A.diag.size()));
+    diagHost_ = std::move(folded.diag);
+    ghostCols_ = std::move(folded.ghostCols);
+    for (std::size_t c = 0; c < 3; ++c)
+      diag_[c] = toDevice(diagHost_[c], "mo_diag_c");
+    return std::move(folded.A);
+  }
+  /// The folded momentum diagonal of component `c`.
+  const std::vector<double>& diagonal(std::size_t c) const { return diagHost_[c]; }
+  /// The first component with the same diagonal, for each component: a slip face holds one
+  /// component and not the others. All 0 when no face is closed.
+  std::array<std::size_t, 3> sameDiagonal() const {
+    std::array<std::size_t, 3> first{};
+    for (std::size_t c = 0; active() && c < 3; ++c)
+      while (first[c] < c && diagHost_[first[c]] != diagHost_[c])
+        ++first[c];
+    return first;
+  }
+
+  /// Give the ghost entries of a per-cell flag the value of their mirror cells.
+  void mirrorFlags(std::vector<char>& flag) const {
+    const std::size_t first = flag.size() - ghosts_.slots().size();
+    for (std::size_t g = 0; g < ghosts_.slots().size(); ++g)
+      flag[first + g] = flag[static_cast<std::size_t>(ghosts_.slots()[g].mirror.cell)];
+  }
+
+  /// The fills, the folds and the flux balance, once every operator is built. `pocket` flags the
+  /// cells the ghost projection decouples (may be empty).
+  /// @throws std::runtime_error if the prescribed velocities do not balance.
+  void finish(const AmrCutCell<Bits>& mom, const AmrPoisson<3, Bits>& pres, const FaceGeom& geom,
+              const std::vector<char>& pocket) {
+    if (!active())
+      return;
+    const Index n = mom.numLeaves();
+    fill_ = buildDomainFill(ghosts_, bc_, n, [&](Index i) {
+      return mom.isFluid(i) && !(!pocket.empty() && pocket[static_cast<std::size_t>(i)]);
+    });
+    fold_ = buildDomainFold(ghostCols_, geom, n);
+    ghostCols_ = {};
+    inflow_.build(pres, bc_, [&](Index i) { return mom.isFluid(i); });
+    inflow_.requireBalance(bc_);
+    stale_ = false;
+  }
+
+  // ---- step ------------------------------------------------------------------------------------
+  /// Take over prescribed velocities changed since the last step.
+  /// @throws std::runtime_error if they do not balance.
+  void refresh() {
+    if (!stale_ || !active())
+      return;
+    inflow_.requireBalance(bc_);
+    uploadDomainVelocity(fill_, ghosts_, bc_);
+    stale_ = false;
+  }
+  void fillVelocity(const std::array<View<double>, 3>& u) const {
+    if (active())
+      fillDomainVelocity(fill_, u[0], u[1], u[2]);
+  }
+  void fillScalar(View<double> v, ScalarFill rule) const {
+    if (active() && rule != ScalarFill::None)
+      fillDomainScalar(fill_, v, linearPressure_ && rule == ScalarFill::Pressure);
+  }
+  /// `foldDomainAdvection` on the upwind operator just built.
+  void foldAdvection(View<double> advDiag, View<double> advCoef) const {
+    if (active())
+      foldDomainAdvection(fold_, fill_, advDiag, advCoef);
+  }
+  /// `foldDomainRhs` for component `c`.
+  void foldRhs(int c, bool advection, View<double> b) const {
+    if (active())
+      foldDomainRhs(fold_, fill_, c, advection, b);
+  }
+  /// `op` with the diagonal of component `c`.
+  MomentumOp componentOperator(MomentumOp op, int c) const {
+    if (active())
+      op.diag = diag_[static_cast<std::size_t>(c)];
+    return op;
+  }
+
+ private:
+  DomainConditions bc_;               // what setCondition asked for
+  bool stale_ = false;                // a prescribed velocity changed since the last step
+  bool linearPressure_ = true;        // setWallPressure
+  DomainGhosts<Bits> ghosts_;         // the ghost slots (host registry)
+  DomainFill fill_;                   // their values
+  DomainFold fold_;                   // the ghost columns taken out of the momentum operator
+  DomainInflow inflow_;               // the flux balance of the prescribed velocities
+  std::array<View<double>, 3> diag_;  // momentum diagonal per component, ghosts folded in
+  std::array<std::vector<double>, 3> diagHost_;
+  std::vector<std::vector<std::pair<Index, double>>> ghostCols_;  // between foldMomentum and finish
 };
 
 }  // namespace peclet::amr
