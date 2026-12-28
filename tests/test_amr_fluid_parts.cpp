@@ -51,6 +51,7 @@ Result run(const Case& c, const Sdf& solid, bool pcg) {
   f.setViscosity(0.05);
   f.setDt(0.02);
   f.setMomentumTol(1e-12);
+  f.setMomentumMG(false);  // nu dt/h^2 = 0.26: plain BiCGStab is much faster
   f.setPressureTol(1e-12);
   f.setPressurePCG(pcg);
   f.setGhostProjection(false);
