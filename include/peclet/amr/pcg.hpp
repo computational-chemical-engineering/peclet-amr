@@ -30,6 +30,7 @@
 #include <functional>
 
 #include "peclet/amr/common.hpp"
+#include "peclet/amr/fluid_parts.hpp"
 #include "peclet/amr/fv_op.hpp"
 #include "peclet/amr/multigrid.hpp"
 #include "peclet/core/common/view.hpp"
@@ -135,6 +136,9 @@ class PCG {
   /// Whether to project out the constant nullspace (default true; set false for the
   /// non-singular homogeneous-Dirichlet operator).
   void setSingular(bool s) { singular_ = s; }
+  /// The connected parts of the fluid: a singular operator has one constant per part, so each
+  /// part's mean is projected out. Inactive (the default): one mean over all fluid cells.
+  void setParts(const PartMeans& parts) { parts_ = parts; }
 
   /// Distributed solve (docs/amr_distributed_flow.md, rung 3): `refresh` re-fills the ghost
   /// tail [n, nExt) of a vector before its neighbour entries are read (the CG direction ahead
@@ -171,10 +175,13 @@ class PCG {
     // Krylov quantity so the iteration stays in the well-posed fluid range (mirrors flow
     // removeMean∘maskSolid).
     auto project = [&](View<double> u) {
-      if (singular_)
+      if (singular_ && !parts_.active()) {
         removeMeanVolReduced(u, invVol, mask, n, dotReduce_);
-      else
-        maskSolid(u, mask, n);
+        return;
+      }
+      maskSolid(u, mask, n);
+      if (singular_)
+        removePartMeans(parts_, invVol, u);
     };
     auto vdot = [&](View<const double> a, View<const double> b) {
       const double s = dotVol(a, b, invVol, n);
@@ -269,6 +276,7 @@ class PCG {
   double omega_ = 0.8;
   int cyclesPerPrec_ = 1;
   bool singular_ = true;
+  PartMeans parts_;
   std::function<void(View<double>)> haloFn_;  // ghost-tail refresh (unset ⇒ no-op)
   std::function<double(double)> dotReduce_;   // global reduction (unset ⇒ local)
   Index nExt_ = 0;                            // extended (local+ghost) scratch size

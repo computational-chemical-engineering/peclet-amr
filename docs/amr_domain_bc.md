@@ -206,11 +206,18 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
 
 ### 4.5 Null space
 
-- **No open face**: singular, today's mean removal. Also check the net prescribed flux and raise, with the numbers, if
+- **No open face**: singular, mean removal per connected part (below). Also check the net prescribed flux and raise, with the numbers, if
   `|Σ Q| > 1e-10 Σ|Q|`, using openness-weighted areas.
 - **At least one open face**: `pcg_.setSingular(false)`; `setRemoveMean(false)` on all levels; `gpProject` becomes a no-op.
-- **Fluid components** (BFS on one rank, label propagation when distributed): with an open face somewhere, a component that has
-  none is singular by itself. With net inflow it is rejected ("sealed inlet pocket", flow's rule). Otherwise remove its own mean on level 0.
+- **Connected parts of the fluid**, i.e. cells joined through faces of openness > 0 (`fluid_parts.hpp`). A part without an open
+  face has its own free pressure constant, also in a box without any open face, periodic or closed. As built, for the aperture
+  projection on one rank: with two or more parts the pressure solve removes the volume mean of each part instead of one mean over
+  all fluid cells, on level 0 only: in MG-PCG from the right-hand side, the residuals and the iterate, in the plain V-cycles from
+  the iterate (they never removed a mean from the right-hand side). The coarse levels keep their one mean. One mean for all parts
+  is not a projection onto the range of the operator, and the run diverged. With one part the code path is the old one, bit for
+  bit. A part whose prescribed fluxes do not balance is rejected ("sealed inlet pocket", flow's rule).
+  - Not built: open faces (WO4). A part that touches one has no free constant and must be left out of the labels.
+  - Not covered: more than one rank. The labels are not joined across blocks, and a distributed solve still removes one mean.
 - **Bottom solver**: flow allows the automatic agglomerated bottom only for the singular operator, since its divergence floor
   rose from 8e-8 to 2e-5 on a 128×32×32 inflow/outflow channel, "suspected float round-off" [R]. amr's operators are FP64 and
   `AmgBottom` handles an anchored operator [R]. **Allow it here**, subject to gate G9. If G9 fails, take flow's rule.

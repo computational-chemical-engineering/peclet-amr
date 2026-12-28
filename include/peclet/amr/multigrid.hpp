@@ -35,6 +35,7 @@
 #include "peclet/amr/assembly.hpp"    // assembleFv (device per-level operator rebuild, D5)
 #include "peclet/amr/block_octree.hpp"
 #include "peclet/amr/common.hpp"
+#include "peclet/amr/fluid_parts.hpp"
 #include "peclet/amr/fv_op.hpp"
 #include "peclet/amr/poisson.hpp"
 #include "peclet/core/common/host_parallel.hpp"
@@ -220,6 +221,11 @@ class Multigrid {
   /// blows up under large transient divergence). The bit-exact-vs-host MG test keeps this OFF.
   void setRemoveMean(bool on) { removeMean_ = on; }
 
+  /// The parts of the fluid on the finest level: under `setRemoveMean` their means are removed
+  /// there one by one (inactive: the one mean over all fluid cells). The coarser levels keep the
+  /// one mean. Set it again after a build.
+  void setFineParts(const PartMeans& parts) { fineParts_ = parts; }
+
   /// Turn every level's operator into the Helmholtz form H = c0·I + cD·L (default c0=0,
   /// cD=1 ⇒ the pure Laplacian L). With c0=idiag, cD=−μ the hierarchy represents the
   /// momentum operator idiag·I − μ∇² and (being non-singular for c0≠0) is an effective
@@ -293,8 +299,7 @@ class Multigrid {
         for (int s = 0; s < bottom; ++s)
           jacobiFv(lv.op, lv.x, bc, lv.tmp, omega);
       }
-      if (removeMean_)
-        removeMeanFv(lv.op, lv.x);
+      removeLevelMean(L);
       return;
     }
     for (int s = 0; s < pre; ++s)
@@ -311,8 +316,7 @@ class Multigrid {
     prolongAdd(lv.c2p, View<const double>(cl.x), lv.x, lv.n);
     for (int s = 0; s < post; ++s)
       jacobiFv(lv.op, lv.x, bc, lv.tmp, omega);
-    if (removeMean_)
-      removeMeanFv(lv.op, lv.x);
+    removeLevelMean(L);
   }
 
   /// Solve L_quad u = rhs (the 2nd-order graded operator) by deferred correction:
@@ -365,6 +369,17 @@ class Multigrid {
   };
 
  private:
+  /// The nullspace projection of the iterate of level L (`setRemoveMean`, `setFineParts`).
+  void removeLevelMean(std::size_t L) {
+    Level& lv = levels_[L];
+    if (!removeMean_)
+      return;
+    if (L == 0 && fineParts_.active())
+      removePartMeans(fineParts_, View<const double>(lv.op.invVol), lv.x);
+    else
+      removeMeanFv(lv.op, lv.x);
+  }
+
   // Upload the device hierarchy from the host AmrMultigrid hmg_ (which already holds
   // the uniform-coarsened octrees + per-level operators with coarsened openness). Each
   // level's face CSR is built from hmg_->op(L), so the device operator == that host
@@ -609,6 +624,7 @@ class Multigrid {
   std::vector<Level> levels_;
   Vec<Dim> origin_{};           // lower corner of the box, where the openness is sampled
   bool kappaRestrict_ = false;  // default: plain volume-average restriction
+  PartMeans fineParts_;         // active: per-part means on the finest level
   bool removeMean_ = false;     // default off; per-level nullspace projection for singular MG-PCG
   Bottom bottomKind_ = Bottom::Auto;
   Index bottomExtent_ = 4;

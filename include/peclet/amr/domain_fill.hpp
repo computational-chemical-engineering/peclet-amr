@@ -17,6 +17,7 @@
 #include "peclet/amr/cut_cell.hpp"
 #include "peclet/amr/domain_ghosts.hpp"
 #include "peclet/amr/face_geom.hpp"
+#include "peclet/amr/fluid_parts.hpp"
 #include "peclet/amr/poisson.hpp"
 #include "peclet/core/common/view.hpp"
 
@@ -259,31 +260,16 @@ class DomainInflow {
     if (!any)
       return;
     const Index n = ap.numLeaves();
-    std::vector<int> part(static_cast<std::size_t>(n), -1);
-    std::vector<Index> stack;
-    for (Index s = 0; s < n; ++s) {
-      if (part[static_cast<std::size_t>(s)] >= 0 || !isFluid(s))
+    const FluidParts parts = labelFluidParts(ap, isFluid);
+    area_.resize(static_cast<std::size_t>(parts.count));
+    for (Index i = 0; i < n; ++i) {
+      if (!isFluid(i))
         continue;
-      const auto id = static_cast<int>(area_.size());
-      std::array<double, 6> area{};
-      part[static_cast<std::size_t>(s)] = id;
-      stack.assign(1, s);
-      while (!stack.empty()) {
-        const Index i = stack.back();
-        stack.pop_back();
-        ap.forEachFaceFull(i, [&](Index j, int, int, double a, double, double alpha) {
-          if (alpha <= 0.0)
-            return;
-          if (const int f = ap.domainFaceOf(j); f >= 0) {
-            if (isFluid(i))
-              area[static_cast<std::size_t>(f)] += alpha * a;
-          } else if (part[static_cast<std::size_t>(j)] < 0) {
-            part[static_cast<std::size_t>(j)] = id;
-            stack.push_back(j);
-          }
-        });
-      }
-      area_.push_back(area);
+      auto& area = area_[static_cast<std::size_t>(parts.label[static_cast<std::size_t>(i)])];
+      ap.forEachFaceFull(i, [&](Index j, int, int, double a, double, double alpha) {
+        if (const int f = ap.domainFaceOf(j); f >= 0 && alpha > 0.0)
+          area[static_cast<std::size_t>(f)] += alpha * a;
+      });
     }
   }
 

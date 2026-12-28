@@ -1073,7 +1073,15 @@ class AmrFlow {
       presMGD_.setBottom(presBottom_);
     else
       presMG_.setBottom(presBottom_);
-    // Singular pressure (every domain face periodic or closed): per-level nullspace projection.
+    // Singular pressure (every domain face periodic or closed): per-level nullspace projection, on
+    // the finest level per connected part of the fluid. Ghost projection: findPocketCells has left
+    // one part. More than one rank: still one mean for all parts (docs/amr_domain_bc.md §4.5).
+    presParts_ =
+        dist_ || ghostProj_ ? PartMeans{} : buildPartMeans(labelFluidParts(pres_, [this](Index i) {
+          return hasOpenFace(pres_, i);
+        }));
+    presMG_.setFineParts(presParts_);
+    pcg_.setParts(presParts_);
     if (dist_) {
       presMGD_.setRemoveMean(true);
       pcg_.setDistributed([this](View<double> v) { presMGD_.sync(0, v); }, allred_,
@@ -2931,6 +2939,7 @@ class AmrFlow {
   AmrCutCell<Bits> mom_;
   AmrPoisson<3, Bits> pres_;
   Multigrid<3, Bits> presMG_;
+  PartMeans presParts_;  // the parts with a free pressure constant each (aperture path, one rank)
   /// docs/amr_mg_depth.md §6.8's two pressure-ladder parameters. `presBottomExtent_` is the
   /// measured shipped default (§11.4); `presBottom_` is `auto`.
   typename Multigrid<3, Bits>::Bottom presBottom_ = Multigrid<3, Bits>::Bottom::Auto;
