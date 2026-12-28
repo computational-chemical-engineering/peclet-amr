@@ -11,6 +11,7 @@
 //   cut at wall   a sphere that sticks out of a wall face, advection on
 //   graded        refined leaves in a lid corner, from the start and adapted during the run
 //   refusals      every combination §4.9 rules out raises and names the face
+//   failed setSolid  step refuses after it, and the next setSolid starts afresh
 //
 #include <algorithm>
 #include <array>
@@ -491,6 +492,50 @@ void test_refusals() {
   PECLET_AMR_CHECK(type && flux && after > 2.0 * before);
 }
 
+/// A setSolid that throws leaves no operator: step refuses instead of running on a half-built one,
+/// a face may change its type again, and the next setSolid gives the solver a fresh one has.
+void test_failed_set_solid() {
+  const double h = 1.0 / 16;
+  const BO t(IVec<3>{16, 16, 4}, 0);
+  const auto plug = [&](AmrFlow<21>& f) {
+    configure(f, t, h, 0.1, 0.05);
+    f.setGhostProjection(false);
+    f.setDomainBc(kXlo, kInflow, Vec<3>{1.0, 0.0, 0.0});
+    f.setDomainBc(kXhi, kInflow, Vec<3>{1.0, 0.0, 0.0});
+    f.setDomainBc(kYlo, kWall);
+    f.setDomainBc(kYhi, kWall);
+  };
+  AmrFlow<21> f, fresh;
+  plug(f);
+  f.setSolid(kAllFluid);
+  march(f, 1);
+  bool threw = false, refused = false;
+  try {
+    f.setSolid([](const Vec<3>& x) { return std::fabs(x[0] - 0.5) - 0.13; });
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  try {
+    march(f, 1);
+  } catch (const std::runtime_error& e) {
+    refused = std::string(e.what()).find("no cut-cell operator") != std::string::npos;
+  }
+  PECLET_AMR_CHECK(threw && refused);
+  if (!refused)
+    return;
+  f.setDomainBc(kYhi, kSlip);
+  f.setSolid(kAllFluid);
+  march(f, 3);
+  plug(fresh);
+  fresh.setDomainBc(kYhi, kSlip);
+  fresh.setSolid(kAllFluid);
+  march(fresh, 3);
+  const bool same = sameBits(fieldsOf(f), fieldsOf(fresh));
+  std::printf("[domain_bc] failed setSolid: step refused %d, next setSolid as a fresh solver %d\n",
+              refused, same);
+  PECLET_AMR_CHECK(same);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -503,6 +548,7 @@ int main(int argc, char** argv) {
   test_cut_at_wall();
   test_graded();
   test_refusals();
+  test_failed_set_solid();
   Kokkos::finalize();
   PECLET_AMR_RETURN_TEST_RESULT();
 }

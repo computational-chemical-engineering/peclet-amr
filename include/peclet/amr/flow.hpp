@@ -762,10 +762,13 @@ class AmrFlow {
   /// Build the cut-cell operators (host) + upload all device structures. Requires the
   /// density / viscosity / dt to be set first (the momentum operator carries ρ/dt and μ).
   ///
-  /// With a closed domain face (`setDomainBc`) the solid is mirrored at it: every sample outside
-  /// the box is taken at the reflected point, so `sdfFn` is never evaluated there.
+  /// With a closed domain face (`setDomainBc`) the solid is mirrored at it: a sample behind the
+  /// face, at most a few cells away, is taken at its mirror image inside the box.
+  ///
+  /// If it throws, the solver has no operator: `step` refuses until a later call succeeds.
   template <class SdfFn>
   void setSolid(SdfFn&& sdfFn) {
+    ready_ = false;
     if (bc_.allPeriodic()) {
       buildSolver(sdfFn);
       return;
@@ -1519,7 +1522,7 @@ class AmrFlow {
       throw std::runtime_error(std::string("amr::AmrFlow::") + what +
                                ": no cut-cell operator -- call setSolid() first (Python: "
                                "Flow.set_solid / set_solid_spheres; after begin_adapt, "
-                               "finish_adapt)");
+                               "finish_adapt; a set_solid that raised leaves none)");
   }
 
   /// density, viscosity and dt are baked into the momentum operator by setSolid. Stepping after one
