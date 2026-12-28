@@ -2,8 +2,9 @@
 // removal of the mean of each part (docs/amr_domain_bc.md §4.5). With no open domain face the
 // pressure of every part is free up to its own constant.
 //
-// One rank only: the labels are not joined across blocks, so a distributed solve still removes one
-// mean over all parts.
+// Single Octree only: the labels are not joined across blocks, so a solve on a DistributedOctree, at
+// one rank too, still removes one mean over all parts. With two or more parts it diverges, and
+// AmrFlow::step throws.
 #ifndef PECLET_AMR_FLUID_PARTS_HPP
 #define PECLET_AMR_FLUID_PARTS_HPP
 
@@ -24,7 +25,7 @@ struct FluidParts {
 
 /// Label the parts that contain at least one leaf with `seed(i)`, in the order of their first such
 /// leaf. A part takes in every leaf it reaches, whether `seed` holds there or not. Serial walk over
-/// the openness of `ap` (one rank).
+/// the openness of `ap` (a single Octree).
 template <int Dim, unsigned Bits, class SeedFn>
 FluidParts labelFluidParts(const AmrPoisson<Dim, Bits>& ap, SeedFn&& seed) {
   const Index n = ap.numLeaves();

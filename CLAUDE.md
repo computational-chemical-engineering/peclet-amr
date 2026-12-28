@@ -67,15 +67,15 @@ PYTHONPATH=$PWD/build_q OMP_NUM_THREADS=1 python python/state_hash.py --check py
 export PATH=/usr/local/cuda-13.2/bin:$PATH                 # for the nvidia-cuda prefix
 ```
 
-**Counts** (host-openmp): **123** C++ ctests (35 single-rank + 22 distributed binaries × np = 1, 2,
+**Counts** (host-openmp): **127** C++ ctests (35 single-rank + 23 distributed binaries × np = 1, 2,
 4, 8) + 7 `bench` (four `study_amr_*`, `bench_amr_flow`, `amr_domain_orders`,
 `amr_stability_guard_domain`) + 14 `python` (`python_amr`,
 `python_amr_np2`, `python_origin_shift`, `python_origin_shift_np2`, `python_amr_seam_records` ×3 at np = 1, 2, 4, `python_input_validation`,
 `python_domain_bc`, `python_stub_sync`, `python_state_hash`, `python_flow_parity`,
-`python_amr_tg_graded`, `python_amr_lid_cavity` — the last two also carry the `bench` label) = **144**;
-`-LE 'bench|np8'` runs 113 of them and `-L np8` the remaining 22. (The closed domain faces added `amr_domain_poisson`, `amr_domain_bc` and `amr_fluid_parts` single-rank and, under
+`python_amr_tg_graded`, `python_amr_lid_cavity` — the last two also carry the `bench` label) = **148**;
+`-LE 'bench|np8'` runs 116 of them and `-L np8` the remaining 23. (The closed domain faces added `amr_domain_poisson`, `amr_domain_bc` and `amr_fluid_parts` single-rank and, under
 `bench`, `amr_domain_orders` and `amr_stability_guard_domain`, 2026-12-27; `amr_distributed_outer_stop` — the outer loop stops on the global maximum — a 22nd
-distributed binary, 2026-12-28.
+distributed binary, 2026-12-28; `amr_distributed_divergence` — a diverged step throws on every rank — a 23rd, 2026-12-29.
 115 / 128 until 2026-09-25,
 when `amr_stability_guard` — the collocated no-kick gate — added a 32nd single-rank binary;
 111 / 124 until 2026-09-24,

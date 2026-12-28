@@ -211,13 +211,18 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
 - **At least one open face**: `pcg_.setSingular(false)`; `setRemoveMean(false)` on all levels; `gpProject` becomes a no-op.
 - **Connected parts of the fluid**, i.e. cells joined through faces of openness > 0 (`fluid_parts.hpp`). A part without an open
   face has its own free pressure constant, also in a box without any open face, periodic or closed. As built, for the aperture
-  projection on one rank: with two or more parts the pressure solve removes the volume mean of each part instead of one mean over
+  projection on a single `Octree`: with two or more parts the pressure solve removes the volume mean of each part instead of one mean over
   all fluid cells, on level 0 only: in MG-PCG from the right-hand side, the residuals and the iterate, in the plain V-cycles from
   the iterate (they never removed a mean from the right-hand side). The coarse levels keep their one mean. One mean for all parts
   is not a projection onto the range of the operator, and the run diverged. With one part the code path is the old one, bit for
   bit. A part whose prescribed fluxes do not balance is rejected ("sealed inlet pocket", flow's rule).
   - Not built: open faces (WO4). A part that touches one has no free constant and must be left out of the labels.
-  - Not covered: more than one rank. The labels are not joined across blocks, and a distributed solve still removes one mean.
+  - Not covered: a `DistributedOctree`, at one rank too. The labels are not joined across blocks, and its solve still removes one
+    mean. With two or more parts the aperture projection diverges there (two wavy slabs, 16³: max u 1.9e13 after the first step at
+    np 1), and `step` throws on every rank. The limit: the solve ended with a residual norm above 1e3 times the one it started from
+    and above 1e-10 |u*|/h (`divergence_guard.hpp`), or the velocity is not finite. A healthy solve never raised its
+    residual in the ctests; the diverging one raises it by 3e4 to 1e16. With a limit of 5 to 10 pressure iterations the rise stays
+    smaller, and the run ends at the velocity instead, within 10 steps in the cases tried. The plain V-cycles do not diverge there.
   - The ghost projection solves one part only, see §4.6.
 - **Bottom solver**: flow allows the automatic agglomerated bottom only for the singular operator, since its divergence floor
   rose from 8e-8 to 2e-5 on a 128×32×32 inflow/outflow channel, "suspected float round-off" [R]. amr's operators are FP64 and

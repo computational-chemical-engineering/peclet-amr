@@ -40,6 +40,7 @@
 #include "peclet/amr/distributed_adapt.hpp"    // transferGradients (distributed finishAdapt)
 #include "peclet/amr/distributed_flow_mg.hpp"  // distributed pressure MG (initMpi mode)
 #include "peclet/amr/distributed_octree.hpp"
+#include "peclet/amr/divergence_guard.hpp"   // what step judges to throw
 #include "peclet/amr/domain_fill.hpp"        // closed domain faces: ghost fills and folds
 #include "peclet/amr/face_geom.hpp"          // FaceGeom (shared with the device assembler)
 #include "peclet/amr/facegeom_assembly.hpp"  // assembleFaceGeom (D4/D6)
@@ -960,7 +961,8 @@ class AmrFlow {
       presMG_.setBottom(presBottom_);
     // Singular pressure (every domain face periodic or closed): per-level nullspace projection, on
     // the finest level per connected part of the fluid. Ghost projection: findPocketCells has left
-    // one part. More than one rank: still one mean for all parts (docs/amr_domain_bc.md §4.5).
+    // one part. DistributedOctree (any number of ranks): still one mean for all parts
+    // (docs/amr_domain_bc.md §4.5).
     presParts_ =
         dist_ || ghostProj_ ? PartMeans{} : buildPartMeans(labelFluidParts(pres_, [this](Index i) {
           return hasOpenFace(pres_, i);
@@ -1416,6 +1418,7 @@ class AmrFlow {
         "then set_velocity()/set_pressure()");
   }
 
+  /// Throws, on every rank, when the pressure solve or the velocity has diverged.
   void step(int momIters = 100, int presIters = 60) {
     requireOperator("step");
     requireCurrentOperator();
@@ -1484,6 +1487,8 @@ class AmrFlow {
       }
     }
     project(presIters);  // single pressure projection per step (flow structure)
+    if (!std::isfinite(velocityNorm(u_, geom_.invVol, n_, allred_)))
+      throwDiverged("the velocity is not finite", dist_ != nullptr, ghostProj_);
     spEndStep();
   }
 
@@ -1589,6 +1594,7 @@ class AmrFlow {
       spT = spMark();
       lastPresIters_ = solveGhostBiCGStab(phi_, View<const double>(div_), presIters, presTol_);
       spAdd(SP_PRES, spT);
+      requirePressureSolved();
       spT = spMark();
       finishProjection(n);
       spAdd(SP_FINISH, spT);
@@ -1672,6 +1678,7 @@ class AmrFlow {
                          ? pcg_.solve(presMGD_, phi_, View<const double>(div_), presIters, presTol_)
                          : pcg_.solve(presMG_, phi_, View<const double>(div_), presIters, presTol_);
       lastPresIters_ = R.iters;
+      presRes_ = {R.res0, R.res};
       if (dbg)
         std::fprintf(stderr, "[amr pres] pcg iters=%d res0=%.3e res=%.3e rel=%.3e\n", R.iters,
                      R.res0, R.res, R.res0 > 0 ? R.res / R.res0 : 0.0);
@@ -1680,6 +1687,8 @@ class AmrFlow {
       Kokkos::deep_copy(presMGD_.x(0), 0.0);
       for (int it = 0; it < presIters; ++it)
         presMGD_.vcycle(2, 2, 60, 0.8);
+      presMGD_.sync(0, presMGD_.x(0));
+      presRes_ = vcycleResidual(presMGD_, gx_[0], allred_);  // gx_: scratch here
       Kokkos::deep_copy(phi_, presMGD_.x(0));
       lastPresIters_ = presIters;
     } else {
@@ -1698,13 +1707,25 @@ class AmrFlow {
           std::fprintf(stderr, "[amr pres] vcycle %2d |r|=%.6e\n", it + 1, rn);
         }
       }
+      presRes_ = vcycleResidual(presMG_, gx_[0], allred_);
       Kokkos::deep_copy(leaves(phi_), presMG_.x(0));
       lastPresIters_ = presIters;
     }
     spAdd(SP_PRES, spT);
+    requirePressureSolved();
     spT = spMark();
     finishProjection(n);
     spAdd(SP_FINISH, spT);
+  }
+
+  /// Judge the last pressure solve, while u is still the predictor's (divergence_guard.hpp).
+  void requirePressureSolved() const {
+    const auto velocityOverH = [this] {
+      const View<const double> weight = ghostProj_ ? View<const double>{} : geom_.invVol;
+      return velocityNorm(u_, weight, n_, allred_) / std::min({h0_[0], h0_[1], h0_[2]});
+    };
+    if (presRes_.diverged(velocityOverH))
+      throwDiverged(presRes_.describe(), dist_ != nullptr, ghostProj_);
   }
 
   /// Shared projection tail: build the div-free face field from u* + φ, correct the cell
@@ -2487,6 +2508,7 @@ class AmrFlow {
     Kokkos::deep_copy(gprh_, gpr_);
     const double res0 =
         std::sqrt(allSum(dotPlain(View<const double>(gpr_), View<const double>(gpr_), n)));
+    presRes_ = {res0, res0};
     if (res0 == 0.0)
       return 0;
     double rho = 1, alpha = 1, omega = 1, best = res0;
@@ -2512,6 +2534,7 @@ class AmrFlow {
       axpy(gps_, -alpha, View<const double>(gpv_), n);
       const double snorm =
           std::sqrt(allSum(dotPlain(View<const double>(gps_), View<const double>(gps_), n)));
+      presRes_.end = snorm;
       if (snorm <= tol * res0) {
         axpy(x, alpha, View<const double>(gpph_), n);
         ++it;
@@ -2530,6 +2553,7 @@ class AmrFlow {
       axpy(gpr_, -omega, View<const double>(gpt_), n);
       const double rnorm =
           std::sqrt(allSum(dotPlain(View<const double>(gpr_), View<const double>(gpr_), n)));
+      presRes_.end = rnorm;
       if (rnorm <= tol * res0) {
         ++it;
         break;
@@ -2797,7 +2821,8 @@ class AmrFlow {
   bool implicitFou_ = true;  // implicit-FOU deferred-correction (stable) vs fully-explicit
   int advScheme_ = 0;        // high-order flux: 0 = SOU (default), 1 = Koren TVD
   Index n_ = 0;
-  bool ready_ = false;  // an operator exists (setSolid ran; cleared by beginAdapt)
+  bool ready_ = false;     // an operator exists (setSolid ran; cleared by beginAdapt)
+  SolveResidual presRes_;  // of the last pressure solve
   int lastMomIters_ = 0, lastPresIters_ = 0, lastOuterIters_ = 1;
   // M0 step profiler (PECLET_AMR_PROFILE_STEP): all inert unless stepProf_.
   bool stepProf_ = amrEnvFlag("PECLET_AMR_PROFILE_STEP");

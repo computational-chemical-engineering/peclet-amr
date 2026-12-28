@@ -319,7 +319,7 @@ class Flow:
 
     def step(self, mom_iters: int = 100, pres_iters: int = 60) -> None:
         """
-        Advance one collocated projection step of length dt on device. `mom_iters` caps the momentum solve (BiCGStab, MG-preconditioned) and `pres_iters` the pressure solve (MG-PCG, or BiCGStab under the ghost projection); each stops earlier at its set_momentum_tolerance / set_pressure_tolerance. Collective on a distributed Flow.
+        Advance one collocated projection step of length dt on device. `mom_iters` caps the momentum solve (BiCGStab, MG-preconditioned) and `pres_iters` the pressure solve (MG-PCG, or BiCGStab under the ghost projection); each stops earlier at its set_momentum_tolerance / set_pressure_tolerance. Raises, on every rank, when the pressure solve or the velocity has diverged. Collective on a distributed Flow.
         """
 
     def velocity(self, component: int) -> NDArray[numpy.float64]:

@@ -1419,7 +1419,9 @@ NB_MODULE(_amr, m) {
            "Advance one collocated projection step of length dt on device. `mom_iters` caps the "
            "momentum solve (BiCGStab, MG-preconditioned) and `pres_iters` the pressure solve "
            "(MG-PCG, or BiCGStab under the ghost projection); each stops earlier at its "
-           "set_momentum_tolerance / set_pressure_tolerance. Collective on a distributed Flow.")
+           "set_momentum_tolerance / set_pressure_tolerance. Raises, on every rank, when the "
+           "pressure "
+           "solve or the velocity has diverged. Collective on a distributed Flow.")
       .def("velocity", &Flow::velocity, nb::arg("component"),
            "Per-leaf velocity component (0=x,1=y,2=z), (num_leaves,) float64, in velocity units "
            "(length/time).")
