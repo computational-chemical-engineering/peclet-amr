@@ -223,6 +223,15 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
     and above 1e-10 |u*|/h (`divergence_guard.hpp`), or the velocity is not finite. A healthy solve never raised its
     residual in the ctests; the diverging one raises it by 3e4 to 1e16. With a limit of 5 to 10 pressure iterations the rise stays
     smaller, and the run ends at the velocity instead, within 10 steps in the cases tried. The plain V-cycles do not diverge there.
+  - Accuracy, each part against itself alone after 200 steps (`tests/test_amr_fluid_parts.cpp`): with MG-PCG u and p to 1e-13 or
+    better; with the plain V-cycles u to 2e-13 and p to 2.4e-12 (not 1e-12), the wavy slabs in both.
+  - **Open fault of the aperture path, older than this branch: two parts joined by a pore smaller than a cell.** It needs cells with
+    a solid center and open faces beside the pore, and a force across the plate. 16³, walls on y, a plate from y = 0.30 to 0.62 with
+    a hole of radius 0.0015 (openness 1.15e-3, one part), force (1, 0.5, 0): max u 321 after the first step and 69 after 60, against
+    0.02 and 0.35 with the plate sealed. The divergence of cells with a solid center is dropped, so each side has a net source.
+    Sealed, the mean of each part removes it; joined, the solve drives it through the pore. With the plate sides on cell faces there
+    are no such cells and the same pore gives 0.02 at the first step. A periodic box on main does the same (349 at the first step).
+    The ghost projection (AUTO) gives 0.35. The solve converges, so the check in `step` does not see it. Not repaired here.
   - The ghost projection solves one part only, see §4.6.
 - **Bottom solver**: flow allows the automatic agglomerated bottom only for the singular operator, since its divergence floor
   rose from 8e-8 to 2e-5 on a 128×32×32 inflow/outflow channel, "suspected float round-off" [R]. amr's operators are FP64 and
@@ -249,6 +258,17 @@ flows without a pressure. Therefore, with a closed face, the size of the pinned 
 The count is in cells (leaves), not volume. The components are not the parts of §4.5: a plate thinner than one cell, centered in a layer
 of cells, leaves one part of the aperture geometry but two components. A fully periodic box pins every component but the largest,
 whatever its size, as before.
+
+Measured with such a plate (half thickness 0.3 h, centered in a layer of cells, walls on y):
+
+| Case | Ghost projection (AUTO before the size rule) | Aperture projection (AUTO now) |
+|---|---|---|
+| 24×24×4, cylinder in the smaller channel, advection, 150 steps: mean u of that channel | 4.75e-2 | 6.289e-2 |
+| the same channel alone | 6.56e-2 | 6.288e-2 |
+| 16³, force (1, 0.5, 0): pinned cells; `div(uf)` | 1792 of 4096; 2.2 | none; 4e-9 |
+
+The smaller channel lost 28 % of its velocity. The former rule, which counted the parts of the aperture geometry, was also too strict:
+in one of six packings of 100 spheres (48³) a single trapped cell of 59611 made an explicit request throw.
 
 ### 4.7 Preconditioners and distributed stages
 
@@ -335,6 +355,7 @@ domain faces; `set_domain_bc_profile` until WO6; more than one rank until WO5.
 - `set_solid_spheres(periodic=True)`, the default, applies the minimum image along the axes whose two domain faces are periodic
   only (WO3): a sphere that sticks out through a closed face leaves no solid at the opposite one. `periodic=False` never wraps.
 - `outflow` and `pressure` raise until WO4. A `Flow` on a `DistributedOctree` with a closed face raises at any rank count until WO5.
+- Parts of the fluid: the accuracy per part and an open fault of the aperture projection at a pore smaller than a cell are in §4.5.
 - Not covered here: orders of accuracy, large time steps and graded meshes with a manufactured solution (G5, G6 in WO3); GPU (WO7).
 
 ### 4.11 As built (WO3): orders, stability, a refined lid corner
