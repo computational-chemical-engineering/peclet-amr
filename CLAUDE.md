@@ -67,11 +67,15 @@ PYTHONPATH=$PWD/build_q OMP_NUM_THREADS=1 python python/state_hash.py --check py
 export PATH=/usr/local/cuda-13.2/bin:$PATH                 # for the nvidia-cuda prefix
 ```
 
-**Counts** (host-openmp): **116** C++ ctests (32 single-rank + 21 distributed binaries × np = 1, 2,
-4, 8) + 5 `bench` (four `study_amr_*` + `bench_amr_flow`) + 8 `python` (`python_amr`,
-`python_amr_np2`, `python_amr_seam_records` ×3 at np = 1, 2, 4, `python_state_hash`,
-`python_flow_parity`, `python_amr_tg_graded` — the last also carries the `bench` label) = **129**;
-`-LE 'bench|np8'` runs 102 of them and `-L np8` the remaining 21. (115 / 128 until 2026-09-25,
+**Counts** (host-openmp): **120** C++ ctests (32 single-rank + 22 distributed binaries × np = 1, 2,
+4, 8) + 5 `bench` (four `study_amr_*` + `bench_amr_flow`) + 12 `python` (`python_amr`,
+`python_amr_np2`, `python_amr_seam_records` ×3 at np = 1, 2, 4,
+`python_input_validation`, `python_stub_sync`, `python_origin_shift`,
+`python_origin_shift_np2`, `python_state_hash`,
+`python_flow_parity`, `python_amr_tg_graded` — the last also carries the `bench` label) = **137**;
+`-LE 'bench|np8'` runs 109 of them and `-L np8` the remaining 22. (116 / 133 until 2026-12-28, when
+`amr_distributed_outer_stop` — the outer loop stops on the global maximum — added a 22nd distributed
+binary; 115 / 128 until 2026-09-25,
 when `amr_stability_guard` — the collocated no-kick gate — added a 32nd single-rank binary;
 111 / 124 until 2026-09-24,
 when WO4b's `amr_mg_stages` — the sibling-merge and repartition stages — added a 21st distributed

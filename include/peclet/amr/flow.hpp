@@ -718,7 +718,8 @@ class AmrFlow {
 
   /// Optional Picard outer loop over the lagged advection (mirror of flow's outerIters_): each
   /// outer iteration re-freezes the advecting velocity at the latest u and re-solves the predictor,
-  /// stopping early when the max |Δu| between successive outer iterates falls below `tol`. `n = 1`
+  /// stopping early when the max |Δu| between successive outer iterates (over all ranks) falls
+  /// below `tol`. `n = 1`
   /// (default) is the single lagged step used until now (no extra cost). Only meaningful with
   /// advection on; for Stokes the loop converges in one iteration. n ≥ 1.
   void setOuterIterations(int n, double tol = 1e-6) {
@@ -1477,7 +1478,9 @@ class AmrFlow {
           for (int c = 0; c < 3; ++c)
             dmax = std::max(
                 dmax, maxAbsDiff(View<const double>(u_[c]), View<const double>(uprev_[c]), n));
-          if (dmax < outerTol_)
+          // The GLOBAL maximum: ranks that left the loop on their own would no longer meet the
+          // others in the collectives of the next pass.
+          if (allMax(dmax) < outerTol_)
             break;
         }
         for (int c = 0; c < 3; ++c)
@@ -2101,6 +2104,14 @@ class AmrFlow {
       return s;
     double g = 0.0;
     MPI_Allreduce(&s, &g, 1, MPI_DOUBLE, MPI_SUM, dist_->comm());
+    return g;
+  }
+  /// Global maximum (identity single-rank).
+  double allMax(double m) const {
+    if (!dist_)
+      return m;
+    double g = 0.0;
+    MPI_Allreduce(&m, &g, 1, MPI_DOUBLE, MPI_MAX, dist_->comm());
     return g;
   }
   /// The DOMAIN's fine extent (D1): the block's own single-rank, where block == domain. The
