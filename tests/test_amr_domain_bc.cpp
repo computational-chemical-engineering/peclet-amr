@@ -12,6 +12,8 @@
 //   graded        refined leaves in a lid corner, from the start and adapted during the run
 //   refusals      every combination §4.9 rules out raises and names the face
 //   AUTO          the aperture projection where the solid leaves two parts between closed faces
+//   six faces     uniform flow in and out through all six faces of a graded box is exact
+//   balance       the message of an unbalanced box has the digits needed to balance it
 //   failed setSolid  step refuses after it, and the next setSolid starts afresh
 //
 #include <algorithm>
@@ -542,6 +544,70 @@ void test_auto_projection() {
   PECLET_AMR_CHECK(std::fabs(upper - umax) <= 1e-9 * umax);
 }
 
+/// The same velocity through all six faces is an exact steady flow on any mesh. The mesh is graded
+/// at a corner of the box; the fluxes balance although the faces carry leaves of two sizes.
+void test_uniform_through_all_faces() {
+  const double h = 1.0 / 16;
+  BO t(IVec<3>{8, 8, 4}, 1);
+  t.refineIf([](BO::Code c, unsigned) {
+    const auto b = BO::M::from_code(c).decode();
+    return b[0] >= 10 && b[1] >= 10;
+  });
+  t.balance2to1();
+  for (const char* rule : {"linear", "copy"}) {
+    AmrFlow<21> f;
+    configure(f, t, h, 0.05, 0.03);
+    f.setWallPressure(rule);
+    const Vec<3> u{0.7, -0.4, 0.3};
+    for (int k = 0; k < 6; ++k)
+      f.setDomainBc(k, kInflow, u);
+    f.setSolid(kAllFluid);
+    for (int d = 0; d < 3; ++d)
+      f.setVelocity(d, std::vector<double>(static_cast<std::size_t>(t.numLeaves()), u[d]));
+    march(f, 5);
+    double e = 0.0;
+    for (int d = 0; d < 3; ++d)
+      for (const double v : f.velocity(d))
+        e = std::max(e, std::fabs(v - u[d]));
+    std::printf(
+        "[domain_bc] uniform flow through six faces, %lld leaves, %-6s max |u - U| = %.1e, "
+        "max |p| = %.1e\n",
+        static_cast<long long>(t.numLeaves()), rule, e, maxAbs(f.pressure()));
+    PECLET_AMR_CHECK(e <= 1e-12 && maxAbs(f.pressure()) <= 1e-12);
+  }
+}
+
+/// The fluxes in the message of an unbalanced box are complete: the outflow velocity computed from
+/// them balances. The solid covers part of the inlet, so the open areas differ.
+void test_balance_from_message() {
+  const BO t(IVec<3>{16, 16, 16}, 0);
+  const auto attempt = [&](double out) {
+    AmrFlow<21> f;
+    configure(f, t, 1.0 / 16, 0.1, 0.05);
+    f.setGhostProjection(false);
+    f.setDomainBc(kXlo, kInflow, Vec<3>{1.0, 0.0, 0.0});
+    f.setDomainBc(kXhi, kInflow, Vec<3>{out, 0.0, 0.0});
+    for (int k = 2; k < 6; ++k)
+      f.setDomainBc(k, kWall);
+    try {
+      f.setSolid([](const Vec<3>& x) { return std::hypot(x[0], x[1] - 0.5, x[2] - 0.5) - 0.23; });
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  const std::string msg = attempt(1.0);
+  const auto lo = msg.find("'-x' "), hi = msg.find("'+x' ");
+  PECLET_AMR_CHECK(lo != std::string::npos && hi != std::string::npos);
+  if (lo == std::string::npos || hi == std::string::npos)
+    return;
+  const double out = -std::stod(msg.substr(lo + 5)) / std::stod(msg.substr(hi + 5));
+  const std::string second = attempt(out);
+  std::printf("[domain_bc] outflow velocity %.17g from the message: %s\n", out,
+              second.empty() ? "balances" : second.c_str());
+  PECLET_AMR_CHECK(second.empty());
+}
+
 /// A setSolid that throws leaves no operator: step refuses instead of running on a half-built one,
 /// a face may change its type again, and the next setSolid gives the solver a fresh one has.
 void test_failed_set_solid() {
@@ -599,6 +665,8 @@ int main(int argc, char** argv) {
   test_graded();
   test_refusals();
   test_auto_projection();
+  test_uniform_through_all_faces();
+  test_balance_from_message();
   test_failed_set_solid();
   Kokkos::finalize();
   PECLET_AMR_RETURN_TEST_RESULT();

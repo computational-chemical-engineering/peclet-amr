@@ -306,9 +306,10 @@ class DomainInflow {
   }
 
  private:
+  /// All 17 digits: the user balances the velocities with these fluxes, to 1e-10.
   static std::string number(double v) {
     char b[32];
-    std::snprintf(b, sizeof b, "%.6g", v);
+    std::snprintf(b, sizeof b, "%.17g", v);
     return b;
   }
   static std::string list(const std::array<double, 6>& q) {
