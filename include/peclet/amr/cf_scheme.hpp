@@ -253,6 +253,9 @@ inline bool cfSampleFaceOpen(const AmrPoisson<3, Bits>& ap, const CfSample& s, i
 /// The four diagonal samples are taken like the tangential ones. Two routes of two faces lead from
 /// C to a diagonal D; ALL FOUR faces must have openness ≥ 0.5 (the first of each route seen from C,
 /// the second from D). One missing sample or closed face: no cross term, the value without it.
+///
+/// At a 2:1 face only: the weight dt1·dt2/(4·H1·H2) = ±1/64 and its sign hold for no other jump. A
+/// jump of two levels can remain at a periodic face, where balance2to1 does not look.
 template <unsigned Bits, class Ent, class FluidFn>
 inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
                               Index fine, int axis, double scale, FluidFn&& fluidOk,
@@ -261,6 +264,8 @@ inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& o
     return;
   const std::array<long, 3> bc = ap.loOf(coarse), bf = ap.loOf(fine);
   const unsigned Lc = ap.levelOf(coarse);
+  if (ap.levelOf(fine) + 1 != Lc)
+    return;
   const long sc = 1L << Lc;
   const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
   std::array<CfSample, 4> diag;

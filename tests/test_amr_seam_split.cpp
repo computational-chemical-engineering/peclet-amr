@@ -8,6 +8,7 @@
 //          solenoidal U, with y the two null vectors of D^T at such a seam. An error there of
 //          O(h^2) per area gives an O(1) pressure error, because D weighs that mode with h^2 only.
 //          The order gate of amr_cf_vector cannot see this.
+//  And: no cross term where the level jumps by two (possible at a periodic face).
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -175,6 +176,36 @@ void entryByEntry() {
     PECLET_AMR_CHECK(k > 0);
 }
 
+/// The cross term belongs to a 2:1 face. balance2to1 does not look across the periodic faces, so a
+/// fine box that touches x = 0 leaves a jump of two levels there: no cross term may be added.
+void crossTermNeedsOneLevel() {
+  const Mesh m = [] {
+    Mesh q = makeMesh(32, [](const P3& p, int l) {
+      const bool in = p[1] >= 8 && p[1] < 24 && p[2] >= 8 && p[2] < 24;
+      return l > 2 || (in && p[0] < (l == 2 ? 12 : 8));
+    });
+    q.ap.init(q.t, q.h0);
+    return q;
+  }();
+  auto fluid = [](Index) { return true; };
+  long one = 0, oneWith = 0, two = 0, twoWith = 0;
+  for (Index i = 0; i < m.t.numLeaves(); ++i)
+    m.ap.forEachFaceFull(i, [&](Index j, int a, int, double, double, double) {
+      const int jump = m.lev[static_cast<std::size_t>(j)] - m.lev[static_cast<std::size_t>(i)];
+      if (jump < 1)
+        return;
+      std::vector<peclet::amr::detail::CompEnt> row;
+      peclet::amr::detail::cfAppendCrossTerm(m.ap, row, j, i, a, 1.0, fluid, CfScheme::quadratic);
+      (jump == 1 ? one : two) += 1;
+      (jump == 1 ? oneWith : twoWith) += row.empty() ? 0 : 1;
+    });
+  std::printf("  cross term at a jump of one level: %ld of %ld faces, of two levels: %ld of %ld\n",
+              oneWith, one, twoWith, two);
+  PECLET_AMR_CHECK(oneWith > 0);
+  PECLET_AMR_CHECK(two > 0);
+  PECLET_AMR_CHECK_EQ(twoWith, 0L);
+}
+
 /// RMS over the coarse patches of the seam x = 1/4 of  sum_x w y V (D U) / area, for the two null
 /// vectors: [0] +2 -2 .. on the fine side, -1 +1 .. on the coarse side; [1] the tangential
 /// checkerboard times 1, -1/3, 1, .. on the fine side, 0 on the coarse side. w is a smooth window
@@ -268,6 +299,7 @@ void oddEvenSource() {
 
 int main() {
   entryByEntry();
+  crossTermNeedsOneLevel();
   oddEvenSource();
   PECLET_AMR_RETURN_TEST_RESULT();
 }
