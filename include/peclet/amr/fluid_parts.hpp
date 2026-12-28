@@ -2,8 +2,8 @@
 // removal of the mean of each part (docs/amr_domain_bc.md §4.5). With no open domain face the
 // pressure of every part is free up to its own constant.
 //
-// Single Octree only: the labels are not joined across blocks, so a solve on a DistributedOctree, at
-// one rank too, still removes one mean over all parts. With two or more parts it diverges, and
+// Single Octree only: the labels are not joined across blocks, so a solve on a DistributedOctree,
+// at one rank too, still removes one mean over all parts. With two or more parts it diverges, and
 // AmrFlow::step throws.
 #ifndef PECLET_AMR_FLUID_PARTS_HPP
 #define PECLET_AMR_FLUID_PARTS_HPP
