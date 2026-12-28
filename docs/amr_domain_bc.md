@@ -230,11 +230,20 @@ band violation; the existing handling follows: AUTO falls back to the aperture p
 request throws. On a sphere at finite Re the two projections differ by 0.24 % [R]. The mixed-level sampled band refuses any
 chain or cloud that touches a domain face. `findPocketCells` must skip neighbors `j ≥ n`.
 
-**Two or more parts.** The ghost projection solves the pressure of the largest part and pins the rest (`findPocketCells`). Between
-closed faces the rest may be a whole channel, which then flows without a pressure. Therefore, with a closed face and two or more
-connected parts (§4.5, counted on the aperture openness, parts with at least one fluid cell), AUTO takes the aperture projection with
-a notice (also when the sampled band was asked for), and an explicit request throws and names `set_ghost_projection(False)`. Unchanged: a pocket that only
-the binary openness cuts off inside one connected part is pinned, and so are the smaller parts of a fully periodic box.
+**Two or more parts.** The ghost projection solves the pressure of the largest component of the BINARY graph (a face joins two cells if
+both centers are fluid) and pins the others (`findPocketCells`). Between closed faces another one may be a whole channel, which then
+flows without a pressure. Therefore, with a closed face, the size of the pinned components decides:
+
+- One of them has more than 64 cells (`PocketCells::kMaxBetweenClosedFaces`, about 4 × 4 × 4 cells, a region the grid resolves): AUTO
+  takes the aperture projection with a notice, also when the sampled band was asked for. An explicit request throws and names
+  `set_ghost_projection(False)`.
+- All have 64 cells or fewer: they are pinned, and the ghost projection is used. This holds also for two real parts of the fluid of
+  which the smaller one is that small, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
+  drives a slow creep in it. Take the aperture projection where such a cavity matters.
+
+The count is in cells (leaves), not volume. The components are not the parts of §4.5: a plate thinner than one cell, centered in a layer
+of cells, leaves one part of the aperture geometry but two components. A fully periodic box pins every component but the largest,
+whatever its size, as before.
 
 ### 4.7 Preconditioners and distributed stages
 

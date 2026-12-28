@@ -12,6 +12,10 @@
 //   graded        refined leaves in a lid corner, from the start and adapted during the run
 //   refusals      every combination §4.9 rules out raises and names the face
 //   AUTO          the aperture projection where the solid leaves two parts between closed faces
+//   thin plate    a plate thinner than a cell between two channels: AUTO gives each channel its
+//   flow pocket limit  a sealed pocket of at most 64 cells is pinned, a larger one refuses the
+//   ghost
+//                 projection
 //   six faces     uniform flow in and out through all six faces of a graded box is exact
 //   balance       the message of an unbalanced box has the digits needed to balance it
 //   failed setSolid  step refuses after it, and the next setSolid starts afresh
@@ -544,6 +548,131 @@ void test_auto_projection() {
   PECLET_AMR_CHECK(std::fabs(upper - umax) <= 1e-9 * umax);
 }
 
+/// A plate thinner than a cell, centred in a layer of cells: those cells join the two channels in
+/// the aperture geometry but not in the ghost projection, which would leave the smaller channel
+/// (the one with a cylinder) without a pressure. AUTO gives that channel the flow it has alone.
+void test_thin_plate() {
+  const int N = 24;
+  const double h = 1.0 / N, yPlate = 13.5 * h;
+  const BO t(IVec<3>{N, N, 4}, 0);
+  const auto cylinder = [](const Vec<3>& x) { return std::hypot(x[0] - 0.5, x[1] - 0.79) - 0.09; };
+  const Sdf both = [=](const Vec<3>& x) {
+    return std::min(std::fabs(x[1] - yPlate) - 0.3 * h, cylinder(x));
+  };
+  const Sdf upper = [=](const Vec<3>& x) { return std::min(x[1] - yPlate - 0.3 * h, cylinder(x)); };
+  const auto setUp = [&](AmrFlow<21>& f, const Sdf& solid) {
+    configure(f, t, h, 0.05, 0.02);
+    f.setMomentumMG(false);  // nu dt/h^2 = 0.6: plain BiCGStab is faster
+    f.setBodyForce(1.0, 0.0, 0.0);
+    f.setDomainBc(kYlo, kWall);
+    f.setDomainBc(kYhi, kWall);
+    f.setSolid(solid);
+  };
+  const auto upperMean = [&](int ghost, const Sdf& solid) {
+    AmrFlow<21> f;
+    if (ghost >= 0)
+      f.setGhostProjection(ghost > 0);
+    setUp(f, solid);
+    march(f, 150);
+    const std::vector<double> u = f.velocity(0);
+    double sum = 0.0;
+    int cells = 0;
+    for (Index i = 0; i < t.numLeaves(); ++i)
+      if (f.isFluid(i) && t.bounds(i)[0][1] > 13) {
+        sum += u[static_cast<std::size_t>(i)];
+        ++cells;
+      }
+    return sum / cells;
+  };
+  const double withBoth = upperMean(-1, both), alone = upperMean(0, upper);
+  bool refused = false;
+  try {
+    AmrFlow<21> f;
+    f.setGhostProjection(true);
+    setUp(f, both);
+  } catch (const std::runtime_error& e) {
+    refused = std::string(e.what()).find("set_ghost_projection(False)") != std::string::npos;
+  }
+  std::printf(
+      "[domain_bc] thin plate: mean u of the upper channel %.4e, alone %.4e (%+.2e); "
+      "explicit ghost projection refused %d\n",
+      withBoth, alone, withBoth / alone - 1.0, refused);
+  PECLET_AMR_CHECK(std::fabs(withBoth / alone - 1.0) <= 1e-3);
+  PECLET_AMR_CHECK(refused);
+}
+
+/// Sealed pockets in a box with walls. One trapped cell inside a sphere: the explicit ghost
+/// projection is accepted and the flow outside is that around the full sphere. A box-shaped pocket
+/// of 4 x 4 x 4 cells is still pinned, one of 4 x 4 x 5 is not.
+void test_pocket_limit() {
+  const double h = 1.0 / 16;
+  const BO t(IVec<3>{16, 16, 16}, 0);
+  const auto fluidCells = [&](int ghost, const Sdf& solid, Fields& out) {
+    AmrFlow<21> f;
+    configure(f, t, h, 0.05, 0.02);
+    f.setMomentumMG(false);
+    f.setBodyForce(1.0, 0.5, 0.0);
+    if (ghost >= 0)
+      f.setGhostProjection(ghost > 0);
+    f.setDomainBc(kYlo, kWall);
+    f.setDomainBc(kYhi, kWall);
+    f.setSolid(solid);
+    march(f, 10);
+    out = fieldsOf(f);
+    int cells = 0;
+    for (Index i = 0; i < t.numLeaves(); ++i)
+      cells += f.isFluid(i);
+    return cells;
+  };
+  const auto r = [h](const Vec<3>& x) {
+    return std::hypot(x[0] - 8.5 * h, x[1] - 8.5 * h, x[2] - 8.5 * h);
+  };
+  const Sdf full = [=](const Vec<3>& x) { return r(x) - 3.2 * h; };
+  const Sdf hollow = [=](const Vec<3>& x) { return std::max(full(x), 0.6 * h - r(x)); };
+  Fields a, b;
+  int trapped = -1;
+  try {
+    trapped = fluidCells(1, hollow, a) - fluidCells(1, full, b);
+  } catch (const std::runtime_error& e) {
+    std::printf("[domain_bc] trapped cell: %s\n", e.what());
+  }
+  double du = trapped < 0 ? 1e300 : 0.0;
+  for (Index i = 0; trapped >= 0 && i < t.numLeaves(); ++i) {
+    const auto lo = t.bounds(i)[0];
+    if (lo[0] != 8 || lo[1] != 8 || lo[2] != 8)
+      for (std::size_t c = 0; c < 3; ++c)
+        du = std::max(
+            du, std::fabs(a[c][static_cast<std::size_t>(i)] - b[c][static_cast<std::size_t>(i)]));
+  }
+  // A pocket of 4 x 4 x nz cells in a solid box whose sides, like those of the pocket, are cell
+  // faces.
+  const auto boxShell = [h](int nz) -> Sdf {
+    return [=](const Vec<3>& x) {
+      const double half = 0.5 * nz * h;
+      const double dx = std::fabs(x[0] - 8 * h), dy = std::fabs(x[1] - 8 * h);
+      const double dz = std::fabs(x[2] - 6 * h - half);
+      return std::max(std::max({dx - 4 * h, dy - 4 * h, dz - half - 2 * h}),
+                      std::min({2 * h - dx, 2 * h - dy, half - dz}));
+    };
+  };
+  std::array<bool, 2> isGhost{};
+  for (const int nz : {4, 5}) {
+    Fields atAuto, atGhost;
+    fluidCells(-1, boxShell(nz), atAuto);
+    try {
+      fluidCells(1, boxShell(nz), atGhost);
+      isGhost[static_cast<std::size_t>(nz - 4)] = sameBits(atAuto, atGhost);
+    } catch (const std::runtime_error&) {
+    }
+  }
+  std::printf(
+      "[domain_bc] pocket limit: %d trapped cell, outside it max du %.1e of %.3e; ghost "
+      "projection with 64 cells %d, with 80 %d\n",
+      trapped, du, trapped < 0 ? 0.0 : maxAbs(b[0]), isGhost[0], isGhost[1]);
+  PECLET_AMR_CHECK(trapped == 1 && du <= 1e-10);
+  PECLET_AMR_CHECK(isGhost[0] && !isGhost[1]);
+}
+
 /// The same velocity through all six faces is an exact steady flow on any mesh. The mesh is graded
 /// at a corner of the box; the fluxes balance although the faces carry leaves of two sizes.
 void test_uniform_through_all_faces() {
@@ -665,6 +794,8 @@ int main(int argc, char** argv) {
   test_graded();
   test_refusals();
   test_auto_projection();
+  test_thin_plate();
+  test_pocket_limit();
   test_uniform_through_all_faces();
   test_balance_from_message();
   test_failed_set_solid();

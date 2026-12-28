@@ -195,7 +195,9 @@ class AmrFlow {
       }
       ghostGrad_ = true;  // the directional gradient is part of the scheme
       // Fragmentation guard (pockets decoupled) + coupled mask (1 = row in the Krylov space).
-      gpPocket_ = findPocketCells(*t_, pres_, mom_.sdfCRaw());
+      PocketCells pocket = findPocketCells(*t_, pres_, mom_.sdfCRaw());
+      notePocketCells(pocket);
+      gpPocket_ = std::move(pocket.cell);
       maskC_.assign(static_cast<std::size_t>(t_->numLeaves()), 0.0);
       for (Index i = 0; i < t_->numLeaves(); ++i)
         maskC_[static_cast<std::size_t>(i)] =

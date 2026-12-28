@@ -234,21 +234,40 @@ inline auto makeBinaryOpenFn(SdfFn sdfFn, double h0) {
   return makeBinaryOpenFn(std::forward<SdfFn>(sdfFn), detail::filledVec<3>(h0));
 }
 
+/// The fluid cells the ghost projection decouples, as findPocketCells finds them.
+struct PocketCells {
+  std::vector<char> cell;  ///< per leaf: 1 = pocket
+  int components = 0;      ///< connected components of the fluid
+  Index count = 0;         ///< pocket cells
+  Index largest = 0;       ///< cells of the largest pocket
+
+  /// False for ghost slots (beyond the leaves) and when no search was made.
+  bool contains(Index i) const {
+    const auto k = static_cast<std::size_t>(i);
+    return k < cell.size() && cell[k];
+  }
+
+  /// The largest pocket that may be pinned between closed domain faces: about 4 x 4 x 4 cells, a
+  /// region the grid resolves. A larger one can be a channel of its own, which without a pressure
+  /// flows wrongly. Counted in cells, not in volume, since that is what "resolved" means.
+  static constexpr Index kMaxBetweenClosedFaces = 64;
+};
+
 /// Fragmentation guard (the AMR port of flow's host-BFS pocket guard): the BINARY coupled-face
 /// graph (a face couples two cells iff its binary openness is 1) can FRAGMENT on tight-throat /
 /// enclosed geometries — each pocket then carries its own constant null vector and BiCGStab
-/// breaks down (fields → 1e152, measured in flow on RCP packings). Returns a per-leaf flag:
-/// 1 = fluid cell OUTSIDE the largest connected component (a pocket). Pocket cells are
+/// breaks down (fields → 1e152, measured in flow on RCP packings). Returns the fluid
+/// cells OUTSIDE the largest connected component (the pockets). Pocket cells are
 /// projection-DECOUPLED by the caller (pinned φ=0, excluded from the mean and from the
 /// directional gradients). Scope note (deferred, as in flow's first version): closure rows
 /// adjacent to a pocket may still use pocket-cell velocities as sliver sources — physical
 /// (sealed-pocket u ≈ 0) and local.
 template <unsigned Bits>
-inline std::vector<char> findPocketCells(const BlockOctree<3, Bits>& t,
-                                         const AmrPoisson<3, Bits>& pres,
-                                         const std::vector<double>& sdfC) {
+inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoisson<3, Bits>& pres,
+                                   const std::vector<double>& sdfC) {
   const Index n = t.numLeaves();
-  std::vector<char> pocket(static_cast<std::size_t>(n), 0);
+  PocketCells pocket;
+  pocket.cell.assign(static_cast<std::size_t>(n), 0);
   std::vector<int> comp(static_cast<std::size_t>(n), -1);
   auto fluid = [&](Index i) { return sdfC[static_cast<std::size_t>(i)] > 0.0; };
   int nc = 0;
@@ -272,23 +291,31 @@ inline std::vector<char> findPocketCells(const BlockOctree<3, Bits>& t,
       });
     }
   }
+  pocket.components = nc;
   if (nc <= 1)
     return pocket;
   int mainId = 0;
   for (int c = 1; c < nc; ++c)
     if (compSize[static_cast<std::size_t>(c)] > compSize[static_cast<std::size_t>(mainId)])
       mainId = c;
-  Index nPocket = 0;
+  for (int c = 0; c < nc; ++c)
+    if (c != mainId)
+      pocket.largest = std::max(pocket.largest, compSize[static_cast<std::size_t>(c)]);
   for (Index i = 0; i < n; ++i)
     if (fluid(i) && comp[static_cast<std::size_t>(i)] != mainId) {
-      pocket[static_cast<std::size_t>(i)] = 1;
-      ++nPocket;
+      pocket.cell[static_cast<std::size_t>(i)] = 1;
+      ++pocket.count;
     }
-  std::fprintf(stderr,
-               "[peclet.amr] ghost projection: binary coupled-face graph fragments into %d "
-               "components — decoupling %lld pocket cells outside the main component\n",
-               nc, static_cast<long long>(nPocket));
   return pocket;
+}
+
+/// The notice of a solver that goes on with the ghost projection and pins the pockets.
+inline void notePocketCells(const PocketCells& pocket) {
+  if (pocket.components > 1)
+    std::fprintf(stderr,
+                 "[peclet.amr] ghost projection: binary coupled-face graph fragments into %d "
+                 "components — decoupling %lld pocket cells outside the main component\n",
+                 pocket.components, static_cast<long long>(pocket.count));
 }
 
 // ---- host (oracle) delta appliers --------------------------------------------------------------

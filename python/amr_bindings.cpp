@@ -1283,9 +1283,9 @@ NB_MODULE(_amr, m) {
            "and the only pair cleared for production — the (1, 2) mixed form is march-UNSTABLE "
            "above ~2000 spheres (flow hardening Phase A), kept callable for parity records only. "
            "Raises if the finest band is too thin (a closure would cross a 2:1 boundary), or if "
-           "the box has closed faces (set_domain_bc) and the solid cuts the fluid into parts, of "
-           "which this scheme solves one: AUTO takes the aperture projection there. Call before "
-           "set_solid.")
+           "the box has closed faces (set_domain_bc) and the solid cuts off a part of the fluid of "
+           "more than 64 cells, since this scheme solves the pressure of the largest part only: "
+           "AUTO takes the aperture projection there. Call before set_solid.")
       .def("set_ghost_sampled", &chk::setGhostSampled<Flow>, nb::arg("on"), nb::arg("rho") = 2.2,
            nb::arg("max_samples") = 0L,
            "MIXED-LEVEL CUT BAND (docs/amr_mixed_level_cut_band_plan.md): allow cut cells at "

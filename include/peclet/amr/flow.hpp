@@ -720,7 +720,7 @@ class AmrFlow {
     buildHostOperators(sdfFn, prof);
     GhostOverlay hov;
     GhostOverlaySampled hovS;
-    requireOnePartForGhost(sdfFn);
+    findGhostPockets(sdfFn, prof);
     buildProjectionOverlay(sdfFn, hov, hovS, prof);
     buildPressureHierarchy(sdfFn, prof);
 
@@ -746,7 +746,7 @@ class AmrFlow {
       uploadGhostOverlays(sdfFn, n, hov, hovS);
     allocateStepState(n);
     n_ = n;
-    domain_.finish(mom_, pres_, geom_, gpPocket_);
+    domain_.finish(mom_, pres_, geom_, gpPockets_.cell);
     ready_ = true;
     builtRho_ = rho_;
     builtMu_ = mu_;
@@ -827,29 +827,43 @@ class AmrFlow {
     prof.phase("mom.build (SDF+cut stencils)");
   }
 
-  /// The ghost projection solves the pressure of the largest part of the fluid and pins the rest
-  /// (findPocketCells). Between closed domain faces the rest may be a whole channel, so with two or
-  /// more parts AUTO takes the aperture projection and an explicit request throws. The parts are
-  /// those of the aperture geometry: a pocket that only the binary openness cuts off does not
-  /// count.
+  /// Call `use(openFn)` with the BINARY openness of the ghost projection; sampled mode: the
+  /// level-aware canonical rule (the sampled overlay's face states are FORCED to it — the
+  /// overlay-closed <=> binary-closed invariant).
+  template <class SdfFn, class Use>
+  void withBinaryOpenness(SdfFn& sdfFn, Use&& use) {
+    const auto sdf = [&sdfFn](const Vec<3>& p) { return sdfFn(p); };
+    if (ghostSampled_)
+      use(makeBinaryOpenFnMixed(*t_, pres_, sdf, h0_, origin_, shiftD_));
+    else
+      use(makeBinaryOpenFn(sdf, h0_));
+  }
+
+  /// The ghost projection solves the pressure of the largest component of the binary graph and pins
+  /// the others (findPocketCells). Between closed domain faces another one may be a whole channel:
+  /// with one above PocketCells::kMaxBetweenClosedFaces cells AUTO takes the aperture projection
+  /// and an explicit request throws (docs/amr_domain_bc.md §4.6). In a fully periodic box every
+  /// component but the largest is pinned, whatever its size.
+  ///
+  /// Leaves the binary openness in pres_ and the pockets in gpPockets_ for buildPressureHierarchy.
   template <class SdfFn>
-  void requireOnePartForGhost(SdfFn& sdfFn) {
-    if (!ghostProj_ || !domain_.active())
+  void findGhostPockets(SdfFn& sdfFn, SetupProfiler& prof) {
+    gpPockets_ = {};
+    if (!ghostProj_)
       return;
-    // The overlay reads no openness, and buildPressureHierarchy sets the one of the scheme taken.
-    pres_.buildOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
-    const int parts = labelFluidParts(pres_, [this](Index i) {
-                        return mom_.isFluid(i) && hasOpenFace(pres_, i);
-                      }).count;
-    if (parts < 2)
+    // Single-rank host BFS only: the DISTRIBUTED label-propagation guard is a rung-6 item
+    // (a rank-local BFS would mislabel components that span ranks), so multi-rank runs are
+    // unprotected on fragmenting geometries until it lands.
+    withBinaryOpenness(sdfFn, [this](const auto& openFn) { pres_.buildOpenness(openFn); });
+    prof.phase("buildOpenness (binary)");
+    if (dist_)
       return;
-    const std::string what = "the solid cuts the fluid between the domain faces into " +
-                             std::to_string(parts) + " parts, and the ghost projection solves one";
-    if (ghostProjReq_ == 1)
-      throw std::runtime_error("amr ghost projection: " + what +
-                               "; use set_ghost_projection(False), which solves every part");
-    ghostProj_ = ghostSampled_ = false;
-    noteApertureScheme("took", what);
+    PocketCells pocket = findPocketCells(*t_, pres_, mom_.sdfCRaw());
+    prof.phase("findPocketCells");
+    if (domain_.active() && pocket.largest > PocketCells::kMaxBetweenClosedFaces)
+      rejectGhostPockets(pocket);
+    else
+      gpPockets_ = std::move(pocket);
   }
 
   /// The ghost-projection overlay (classic or sampled); AUTO may fall back to the aperture scheme.
@@ -891,10 +905,25 @@ class AmrFlow {
           "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "
           "boundary — widen the refineToSdf band margin");
     ghostProj_ = false;
+    gpPockets_ = {};
     noteApertureScheme("fell back to", face >= 0
                                            ? "a cut cell is within two cells of domain face '" +
                                                  domainFaceName(face) + "'"
                                            : "the finest band is too thin for the ghost overlay");
+  }
+  /// A pocket too large to pin: an explicit request throws, AUTO takes the aperture projection.
+  void rejectGhostPockets(const PocketCells& pocket) {
+    const std::string what =
+        "the solid cuts the fluid between the domain faces into " +
+        std::to_string(pocket.components) +
+        " parts; the ghost projection solves the largest and would leave out one of " +
+        std::to_string(pocket.largest) + " cells (limit " +
+        std::to_string(PocketCells::kMaxBetweenClosedFaces) + ")";
+    if (ghostProjReq_ == 1)
+      throw std::runtime_error("amr ghost projection: " + what +
+                               "; use set_ghost_projection(False), which solves every part");
+    ghostProj_ = ghostSampled_ = false;
+    noteApertureScheme("took", what);
   }
   static void noteApertureScheme(const char* how, const std::string& why) {
     std::fprintf(stderr,
@@ -909,32 +938,16 @@ class AmrFlow {
   void buildPressureHierarchy(SdfFn& sdfFn, SetupProfiler& prof) {
     presMG_.setOrigin(origin_);  // as pres_ (the distributed hierarchy reads it from the octree)
     if (ghostProj_) {
-      // Ghost projection: the pressure geometry is the BINARY openness on the unchanged MG
-      // rails; the closure physics lives in the overlay (built above). Sampled mode: the
-      // level-aware canonical rule (the sampled overlay's face states are FORCED to it — the
-      // overlay-closed <=> binary-closed invariant).
-      if (ghostSampled_) {
-        auto binFn = makeBinaryOpenFnMixed(
-            *t_, pres_, [&sdfFn](const Vec<3>& p) { return sdfFn(p); }, h0_, origin_, shiftD_);
-        pres_.buildOpenness(binFn);
-        prof.phase("buildOpenness (mixed)");
-        buildPressureMG(binFn);
-        prof.phase("presMG.build");
-      } else {
-        auto binFn = makeBinaryOpenFn([&sdfFn](const Vec<3>& p) { return sdfFn(p); }, h0_);
-        pres_.buildOpenness(binFn);
-        buildPressureMG(binFn);
-      }
+      // Ghost projection: the pressure geometry is the BINARY openness (in pres_ since
+      // findGhostPockets) on the unchanged MG rails; the closure physics lives in the overlay
+      // (built above).
+      withBinaryOpenness(sdfFn, [this](const auto& openFn) { buildPressureMG(openFn); });
+      prof.phase("presMG.build");
       ghostGrad_ = true;  // the directional gradient is part of the scheme
       // Fragmentation guard: pockets outside the main binary component are decoupled (see
       // findPocketCells) — folded into maskC_ below and hidden from the directional gradients.
-      // Single-rank host BFS only: the DISTRIBUTED label-propagation guard is a rung-6 item
-      // (a rank-local BFS would mislabel components that span ranks), so multi-rank runs are
-      // unprotected on fragmenting geometries until it lands.
-      gpPocket_ = dist_ ? std::vector<char>{} : findPocketCells(*t_, pres_, mom_.sdfCRaw());
-      prof.phase("findPocketCells");
+      notePocketCells(gpPockets_);
     } else {
-      gpPocket_.clear();
       auto openFn = [&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); };
       pres_.buildOpenness(openFn);
       buildPressureMG(openFn);
@@ -1184,10 +1197,7 @@ class AmrFlow {
     const GhostOverlay& rows = ghostSampled_ ? hovS.base : hov;
     std::vector<double> mc(static_cast<std::size_t>(n), 0.0);
     for (Index i = 0; i < n; ++i)
-      mc[static_cast<std::size_t>(i)] =
-          (mom_.isFluid(i) && !(!gpPocket_.empty() && gpPocket_[static_cast<std::size_t>(i)]))
-              ? 1.0
-              : 0.0;
+      mc[static_cast<std::size_t>(i)] = (mom_.isFluid(i) && !gpPockets_.contains(i)) ? 1.0 : 0.0;
     for (Index r = 0; r < rows.n; ++r)
       if (!rows.coupled[static_cast<std::size_t>(r)])
         mc[static_cast<std::size_t>(rows.cell[static_cast<std::size_t>(r)])] = 0.0;
@@ -1208,7 +1218,7 @@ class AmrFlow {
       gpsMomDelta_ = uploadCfCsr(msd, "gps_momdelta");
       auto classicOk = [&](Index j, Index i) {
         return j >= 0 && mom_.isFluid(j) && pres_.levelOf(j) == pres_.levelOf(i) &&
-               !(!gpPocket_.empty() && j < n && gpPocket_[static_cast<std::size_t>(j)]);
+               !gpPockets_.contains(j);
       };
       gcS_ = uploadGhostGradCsr(
           buildSampledGradCsr(hovS, *t_, pres_, [&](Index i) { return mom_.isCut(i); }, classicOk));
@@ -2591,10 +2601,10 @@ class AmrFlow {
     // pinned/decoupled, and reading the pinned 0 is the gauge-dependent defect the ghost
     // gradient exists to avoid. Levels via pres_.levelOf: ghost-slot-safe in distributed
     // builds (identical to t_->level for local leaves; the pocket guard is single-rank-only —
-    // gpPocket_ stays empty distributed until the label-propagation guard lands).
+    // gpPockets_ stays empty distributed until the label-propagation guard lands).
     auto ok = [&](Index j, Index i) {
       return j >= 0 && mom_.isFluid(j) && pres_.levelOf(j) == pres_.levelOf(i) &&
-             !(!gpPocket_.empty() && j < n && gpPocket_[static_cast<std::size_t>(j)]);
+             !gpPockets_.contains(j);
     };
     for (Index s = 0; s < m; ++s) {
       const Index i = cells[static_cast<std::size_t>(s)];
@@ -2829,7 +2839,7 @@ class AmrFlow {
   GhostOverlaySampledDev gpOvS_;    // sample-slot overlay (empty unless sampled)
   GhostGradCsrDev gcS_;             // sampled CSR directional-gradient overlay
   CfCsrDev gpsMomDelta_;            // momentum ξ-row seam correction (rscale-folded)
-  std::vector<char> gpPocket_;      // fragmentation guard: 1 = decoupled pocket cell (ghost mode)
+  PocketCells gpPockets_;           // fragmentation guard: the decoupled cells (ghost mode)
   CfCsrDev cfMom_;                  // +μ(∇²_scheme − ∇²_std) momentum RHS overlay
   CfCompCsrDev cfDiv_;              // (D_scheme − D_std) divergence overlay
   std::array<CfCsrDev, 3> cfGrad_;  // (G_scheme − G_std) per gradient axis
