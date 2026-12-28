@@ -145,6 +145,33 @@ inline CfSample cfSampleCube(const AmrPoisson<3, Bits>& ap, const std::array<lon
   return sm;
 }
 
+/// A row under construction: entries of the component (if any) of `proto`.
+template <class Ent>
+struct CfRow {
+  std::vector<Ent>& out;
+  Ent proto;
+  void cell(Index c, double w) {
+    proto.cell = c;
+    proto.w = w;
+    out.push_back(proto);
+  }
+  void sample(const CfSample& s, double w) {
+    for (int k = 0; k < s.n; ++k)
+      cell(s.cell[static_cast<std::size_t>(k)], w * s.weight());
+  }
+};
+
+/// The sample `k` widths of `cell` away from it.
+template <unsigned Bits, class FluidFn>
+inline CfSample cfSampleShifted(const AmrPoisson<3, Bits>& ap, Index cell,
+                                const std::array<int, 3>& k, FluidFn&& fluidOk) {
+  const unsigned L = ap.levelOf(cell);
+  std::array<long, 3> lo = ap.loOf(cell);
+  for (std::size_t d = 0; d < 3; ++d)
+    lo[d] += k[d] * (1L << L);
+  return cfSampleCube(ap, lo, L, fluidOk);
+}
+
 /// Append the scheme's (coarse* − coarse_raw) substitution stencil for ONE directed C/F sub-face
 /// to `out`, scaled. `coarse` is interpolated at `fine`'s tangential position across the face
 /// normal `axis`. CfScheme::standard appends nothing (no substitution). CfScheme::quadratic is
@@ -167,12 +194,7 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
   const unsigned Lc = ap.levelOf(coarse);
   const double sc = static_cast<double>(Index(1) << Lc);
   const double sf = static_cast<double>(Index(1) << ap.levelOf(fine));
-  auto push = [&](Index cell, double w) {
-    Ent e = proto;
-    e.cell = cell;
-    e.w = w;
-    out.push_back(e);
-  };
+  CfRow<Ent> row{out, proto};
   for (int tt = 0; tt < 3; ++tt) {
     if (tt == axis)
       continue;
@@ -204,11 +226,9 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
       const double cUp = dt / (2.0 * H) + 0.5 * dt * dt / (H * H);
       const double cUm = -dt / (2.0 * H) + 0.5 * dt * dt / (H * H);
       const double cUc = -dt * dt / (H * H);
-      push(coarse, scale * cUc);
-      for (int k2 = 0; k2 < sp.n; ++k2)
-        push(sp.cell[static_cast<std::size_t>(k2)], scale * cUp * sp.weight());
-      for (int k2 = 0; k2 < smi.n; ++k2)
-        push(smi.cell[static_cast<std::size_t>(k2)], scale * cUm * smi.weight());
+      row.cell(coarse, scale * cUc);
+      row.sample(sp, scale * cUp);
+      row.sample(smi, scale * cUm);
       continue;
     }
     // Wall-aware one-sided fallback (mixed-level cut-band plan §6.1): when exactly one
@@ -217,11 +237,9 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
     // falling all the way back to the raw coarse value: O(H²) tangential sample error vs the
     // raw fallback's O(H) offset. Both sides gated ⇒ raw fallback (unchanged).
     if (okP != okM) {
-      const CfSample& s1 = okP ? sp : smi;
       const double sgn = okP ? 1.0 : -1.0;
-      push(coarse, -scale * sgn * dt / H);
-      for (int k2 = 0; k2 < s1.n; ++k2)
-        push(s1.cell[static_cast<std::size_t>(k2)], scale * sgn * (dt / H) * s1.weight());
+      row.cell(coarse, -scale * sgn * dt / H);
+      row.sample(okP ? sp : smi, scale * sgn * (dt / H));
     }
   }
 }
@@ -237,6 +255,25 @@ inline bool cfSampleFaceOpen(const AmrPoisson<3, Bits>& ap, const CfSample& s, i
         ap.faceOpenness(s.cell[static_cast<std::size_t>(oct)], t, dir) < 0.5)
       return false;
   return true;
+}
+
+/// The diagonal sample of cfAppendCrossTerm at `k` coarse widths (one component is 0). None where a
+/// face of it on the way from C is closed.
+template <unsigned Bits, class FluidFn>
+inline CfSample cfSampleDiagonal(const AmrPoisson<3, Bits>& ap, Index coarse,
+                                 const std::array<int, 3>& k, FluidFn&& fluidOk) {
+  const CfSample d = cfSampleShifted(ap, coarse, k, fluidOk);
+  for (int t = 0; t < 3; ++t)
+    if (d.ok() && k[static_cast<std::size_t>(t)] != 0 &&
+        !cfSampleFaceOpen(ap, d, t, -k[static_cast<std::size_t>(t)]))
+      return CfSample{};
+  return d;
+}
+
+/// Whether both faces of `cell` along t are open (≥ 0.5).
+template <unsigned Bits>
+inline bool cfBothFacesOpen(const AmrPoisson<3, Bits>& ap, Index cell, int t) {
+  return ap.faceOpenness(cell, t, -1) >= 0.5 && ap.faceOpenness(cell, t, +1) >= 0.5;
 }
 
 /// The cross term of the coarse value at the fine cell's tangential position (t1, t2 the two axes
@@ -257,53 +294,126 @@ inline bool cfSampleFaceOpen(const AmrPoisson<3, Bits>& ap, const CfSample& s, i
 /// At a 2:1 face only: the weight dt1·dt2/(4·H1·H2) = ±1/64 and its sign hold for no other jump. A
 /// jump of two levels can remain at a periodic face, where balance2to1 does not look.
 template <unsigned Bits, class Ent, class FluidFn>
-inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
-                              Index fine, int axis, double scale, FluidFn&& fluidOk,
-                              CfScheme scheme, const Ent& proto = Ent{}) {
-  if (scheme != CfScheme::quadratic)
-    return;
-  const std::array<long, 3> bc = ap.loOf(coarse), bf = ap.loOf(fine);
-  const unsigned Lc = ap.levelOf(coarse);
-  if (ap.levelOf(fine) + 1 != Lc)
-    return;
-  const long sc = 1L << Lc;
+inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, CfRow<Ent>& row, Index coarse,
+                              Index fine, int axis, double scale, FluidFn&& fluidOk) {
   const int t1 = axis == 0 ? 1 : 0, t2 = axis == 2 ? 1 : 2;
+  if (ap.levelOf(fine) + 1 != ap.levelOf(coarse) || !cfBothFacesOpen(ap, coarse, t1) ||
+      !cfBothFacesOpen(ap, coarse, t2))
+    return;
   std::array<CfSample, 4> diag;
-  for (int k = 0; k < 4; ++k) {
-    const int s1 = (k & 1) ? 1 : -1, s2 = (k & 2) ? 1 : -1;
-    std::array<long, 3> lo = bc;
-    lo[t1] += s1 * sc;
-    lo[t2] += s2 * sc;
-    CfSample& d = diag[static_cast<std::size_t>(k)];
-    d = cfSampleCube(ap, lo, Lc, fluidOk);
-    if (!d.ok() || ap.faceOpenness(coarse, t1, s1) < 0.5 || ap.faceOpenness(coarse, t2, s2) < 0.5 ||
-        !cfSampleFaceOpen(ap, d, t1, -s1) || !cfSampleFaceOpen(ap, d, t2, -s2))
+  for (std::size_t q = 0; q < 4; ++q) {
+    std::array<int, 3> k{};
+    k[static_cast<std::size_t>(t1)] = (q & 1) ? 1 : -1;
+    k[static_cast<std::size_t>(t2)] = (q & 2) ? 1 : -1;
+    diag[q] = cfSampleDiagonal(ap, coarse, k, fluidOk);
+    if (!diag[q].ok())
       return;
   }
   // dt/H = ±1/4 on each axis: the fine cell is one of the two halves of the coarse one.
-  const double sign = ((bf[t1] > bc[t1]) == (bf[t2] > bc[t2])) ? 1.0 : -1.0;
-  const double w = scale * sign / 64.0;
-  for (int k = 0; k < 4; ++k) {
-    const CfSample& d = diag[static_cast<std::size_t>(k)];
-    Ent e = proto;
-    e.w = ((k == 0 || k == 3) ? w : -w) * d.weight();
-    for (int q = 0; q < d.n; ++q) {
-      e.cell = d.cell[static_cast<std::size_t>(q)];
-      out.push_back(e);
-    }
-  }
+  const std::array<long, 3> bc = ap.loOf(coarse), bf = ap.loOf(fine);
+  const bool same = (bf[t1] > bc[t1]) == (bf[t2] > bc[t2]);
+  const double w = (same ? scale : -scale) / 64.0;
+  for (std::size_t q = 0; q < 4; ++q)
+    row.sample(diag[q], (q == 0 || q == 3) ? w : -w);
 }
 
 /// (u_C* − u_C) of the FACE VALUE at a 2:1 sub-face, ×`scale`: what D, uf and G substitute.
 template <unsigned Bits, class Ent, class FluidFn>
-inline void cfAppendFaceStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
+inline void cfAppendFaceStencil(const AmrPoisson<3, Bits>& ap, CfRow<Ent>& row, Index coarse,
                                 Index fine, int axis, double scale, FluidFn&& fluidOk,
-                                CfScheme scheme, const Ent& proto = Ent{}) {
-  cfAppendStencil(ap, out, coarse, fine, axis, scale, fluidOk, scheme, proto);
-  cfAppendCrossTerm(ap, out, coarse, fine, axis, scale, fluidOk, scheme, proto);
+                                CfScheme scheme) {
+  cfAppendStencil(ap, row.out, coarse, fine, axis, scale, fluidOk, scheme, row.proto);
+  if (scheme == CfScheme::quadratic)
+    cfAppendCrossTerm(ap, row, coarse, fine, axis, scale, fluidOk);
 }
 
-/// The SEAM SPLIT of the directed face (i, axis, dir) with neighbour `j`, ×`scale`: nothing unless
+/// One sweep over the faces of the local cells: how many forEachFaceFull slots each has, and on
+/// which of its six sides the neighbour is FINER. The seam split asks for the latter at every face
+/// of the mesh, and each answer costs a search in the tree.
+struct CfFaceSweep {
+  std::vector<Index> numSlots;
+  std::vector<std::uint8_t> finer;  ///< bit 2·axis + (dir > 0)
+};
+template <unsigned Bits>
+inline CfFaceSweep cfSweepFaces(const AmrPoisson<3, Bits>& ap, const BlockOctree<3, Bits>& t) {
+  const Index n = t.numLeaves();
+  CfFaceSweep sw;
+  sw.numSlots.assign(static_cast<std::size_t>(n), 0);
+  sw.finer.assign(static_cast<std::size_t>(n), 0);
+  hostParFor(n, [&](Index i) {
+    const unsigned Li = t.level(i);
+    Index slots = 0;
+    unsigned finer = 0;
+    ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double) {
+      ++slots;
+      if (ap.levelOf(j) < Li)
+        finer |= 1u << (2 * axis + (dir > 0 ? 1 : 0));
+    });
+    sw.numSlots[static_cast<std::size_t>(i)] = slots;
+    sw.finer[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(finer);
+  });
+  return sw;
+}
+
+/// Whether the neighbour of `cell` on side `dir` of `axis` is finer. A ghost cell is not in the
+/// sweep and asks the halo (AmrFlow::probeSeamSplit registers the coordinate).
+template <unsigned Bits>
+inline bool cfFinerOnSide(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& sw, Index cell,
+                          int axis, int dir) {
+  if (cell < static_cast<Index>(sw.finer.size()))
+    return (sw.finer[static_cast<std::size_t>(cell)] >> (2 * axis + (dir > 0 ? 1 : 0))) & 1;
+  const Index j = ap.periodicNeighbor(cell, axis, dir);
+  return j >= 0 && ap.levelOf(j) < ap.levelOf(cell);
+}
+
+/// w·δ_tt v_i, by the first rule that applies, all samples fluid and every face on the way with
+/// openness ≥ 0.5:
+///   1. v_{i+t} − 2 v_i + v_{i−t}, both at the level of i;
+///   2. v_i − 2 v_{i+e} + v_{i+2e}, e = +t, else e = −t, both at the level of i;
+///   3. rule 1 with the mean of the 8 children for a finer neighbour;
+///   4. nothing.
+template <unsigned Bits, class Ent, class FluidFn>
+inline void cfAppendSecondDifference(const AmrPoisson<3, Bits>& ap, CfRow<Ent>& row, Index i, int t,
+                                     double w, FluidFn&& fluidOk) {
+  auto sample = [&](int k) {
+    std::array<int, 3> off{};
+    off[static_cast<std::size_t>(t)] = k;
+    return cfSampleShifted(ap, i, off, fluidOk);
+  };
+  auto neighbour = [&](int e) { return ap.faceOpenness(i, t, e) >= 0.5 ? sample(e) : CfSample{}; };
+  // Rule 2 on side e, `next` the sample beside i there. False: a gate fails.
+  auto oneSided = [&](const CfSample& next, int e) {
+    if (next.n != 1 || ap.faceOpenness(next.cell[0], t, e) < 0.5)
+      return false;
+    const CfSample far = sample(2 * e);
+    if (far.n != 1)
+      return false;
+    row.cell(i, w);
+    row.cell(next.cell[0], -2.0 * w);
+    row.cell(far.cell[0], w);
+    return true;
+  };
+  const CfSample up = neighbour(+1), dn = neighbour(-1);
+  const bool sameLevel = up.n == 1 && dn.n == 1;
+  if (!sameLevel && (oneSided(up, +1) || oneSided(dn, -1)))
+    return;
+  if (!up.ok() || !dn.ok())
+    return;
+  row.cell(i, -2.0 * w);
+  row.sample(up, w);
+  row.sample(dn, w);
+}
+
+/// A directed face: cell i, its neighbour j on side `dir` of `axis`, centre distance `dist`.
+struct CfFace {
+  Index i, j;
+  int axis, dir;
+  double dist;
+  /// The same face seen from j.
+  CfFace reversed() const { return {j, i, axis, -dir, dist}; }
+};
+
+/// The SEAM SPLIT of the directed face `f` = (i, j, axis, dir), ×`scale`: nothing unless
 /// i has a FINER neighbour on the opposite side and j is not finer than i; then
 ///
 ///     v_f += (c/32)·Σ_t δ_tt v_i,   c = 1/2 (j same level) or 2/3 (j coarser),   v = u_axis.
@@ -315,79 +425,22 @@ inline void cfAppendFaceStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>&
 /// null-vector equation of D^T in cell i these terms carry exactly the missing sum: half of the
 /// step goes to the next face. The value changes by O(h²), the order of a face value.
 ///
-/// Per tangential axis t the first rule that applies, all samples fluid and every face on the way
-/// with openness ≥ 0.5:
-///   1. v_{i+t} − 2 v_i + v_{i−t}, both at the level of i;
-///   2. v_i − 2 v_{i+e} + v_{i+2e}, e = +t, else e = −t, both at the level of i;
-///   3. rule 1 with the mean of the 8 children for a finer neighbour;
-///   4. nothing.
+/// δ_tt per tangential axis t: cfAppendSecondDifference.
 ///
 /// Velocity only, no pressure in it: NOT a Rhie–Chow term. In D and uf, NOT in G: G keeps its
 /// second order one row away from the seam and the accuracy is the same. The coefficients are
 /// ratios of lengths along one axis each, so they hold for anisotropic cells. The caller gates the
 /// face (both cells regular). docs/amr_seam_tangential_split.md.
 template <unsigned Bits, class Ent, class FluidFn>
-inline void cfAppendSeamSplit(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index i,
-                              int axis, int dir, Index j, double scale, FluidFn&& fluidOk,
-                              CfScheme scheme, const Ent& proto = Ent{}) {
-  if (scheme != CfScheme::quadratic)
-    return;
-  const unsigned L = ap.levelOf(i), Lj = ap.levelOf(j);
-  if (L == 0 || Lj < L)
-    return;
-  const Index behind = ap.periodicNeighbor(i, axis, -dir);
-  if (behind < 0 || ap.levelOf(behind) >= L)
+inline void cfAppendSeamSplit(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& sw, CfRow<Ent>& row,
+                              const CfFace& f, double scale, FluidFn&& fluidOk) {
+  const unsigned L = ap.levelOf(f.i), Lj = ap.levelOf(f.j);
+  if (L == 0 || Lj < L || !cfFinerOnSide(ap, sw, f.i, f.axis, -f.dir))
     return;
   const double w = scale * ((Lj == L) ? 0.5 : 2.0 / 3.0) / 32.0;
-  const std::array<long, 3> lo = ap.loOf(i);
-  auto push = [&](Index cell, double c) {
-    Ent e = proto;
-    e.cell = cell;
-    e.w = c;
-    out.push_back(e);
-  };
-  auto pushSample = [&](const CfSample& s, double c) {
-    for (int k = 0; k < s.n; ++k)
-      push(s.cell[static_cast<std::size_t>(k)], c * s.weight());
-  };
-  for (int t = 0; t < 3; ++t) {
-    if (t == axis)
-      continue;
-    // The cell or children k widths along t; {} when a gate fails.
-    auto sample = [&](int k) {
-      std::array<long, 3> q = lo;
-      q[t] += k * (1L << L);
-      return cfSampleCube(ap, q, L, fluidOk);
-    };
-    auto neighbour = [&](int e) {
-      return ap.faceOpenness(i, t, e) >= 0.5 ? sample(e) : CfSample{};
-    };
-    const CfSample up = neighbour(+1), dn = neighbour(-1);
-    auto central = [&] {
-      push(i, -2.0 * w);
-      pushSample(up, w);
-      pushSample(dn, w);
-    };
-    if (up.n == 1 && dn.n == 1) {
-      central();
-      continue;
-    }
-    auto oneSided = [&](const CfSample& s1, int e) {
-      if (s1.n != 1 || ap.faceOpenness(s1.cell[0], t, e) < 0.5)
-        return false;
-      const CfSample s2 = sample(2 * e);
-      if (s2.n != 1)
-        return false;
-      push(i, w);
-      push(s1.cell[0], -2.0 * w);
-      push(s2.cell[0], w);
-      return true;
-    };
-    if (oneSided(up, +1) || oneSided(dn, -1))
-      continue;
-    if (up.ok() && dn.ok())
-      central();
-  }
+  for (int t = 0; t < 3; ++t)
+    if (t != f.axis)
+      cfAppendSecondDifference(ap, row, f.i, t, w, fluidOk);
 }
 
 struct ScalarEnt {
@@ -434,22 +487,18 @@ struct CompEnt {
 /// byte gate's "no hash moves" acceptance covers the isotropic case, which is every scenario it
 /// runs (all `extent=[1,1,1]`); an anisotropic recording would have moved in the last digits.
 template <unsigned Bits, class Ent, class FluidFn>
-inline void cfAppendFaceValueDelta(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out,
-                                   Index coarse, Index fine, int axis, double dist, double scale,
-                                   FluidFn&& fluidOk, CfScheme scheme, const Ent& proto = Ent{}) {
-  const double H = ap.cellWidth(coarse, axis), h = ap.cellWidth(fine, axis);
-  const double wF = (0.5 * H) / dist, wC = (0.5 * h) / dist;
-  Ent eF = proto, eC = proto;
-  eF.cell = fine;
-  eF.w = scale * (wF - 0.5);
-  eC.cell = coarse;
-  eC.w = scale * (wC - 0.5);
-  out.push_back(eF);
-  out.push_back(eC);
-  cfAppendFaceStencil(ap, out, coarse, fine, axis, scale * wC, fluidOk, scheme, proto);
+inline void cfAppendFaceValueDelta(const AmrPoisson<3, Bits>& ap, CfRow<Ent>& row, const CfFace& f,
+                                   double scale, FluidFn&& fluidOk, CfScheme scheme) {
+  const bool jCoarser = ap.levelOf(f.j) > ap.levelOf(f.i);
+  const Index coarse = jCoarser ? f.j : f.i, fine = jCoarser ? f.i : f.j;
+  const double H = ap.cellWidth(coarse, f.axis), h = ap.cellWidth(fine, f.axis);
+  const double wF = (0.5 * H) / f.dist, wC = (0.5 * h) / f.dist;
+  row.cell(fine, scale * (wF - 0.5));
+  row.cell(coarse, scale * (wC - 0.5));
+  cfAppendFaceStencil(ap, row, coarse, fine, f.axis, scale * wC, fluidOk, scheme);
 }
 
-/// THE velocity face-value delta of the directed face (i, axis, dir) with neighbour `j`, ×`scale` —
+/// THE velocity face-value delta of the directed face `f`, ×`scale` —
 /// the single source of truth shared by the divergence RHS and the advecting face field, so that
 /// `D_std(Δuf) ≡ Δ_cfDiv` holds entry by entry (docs/amr_cf_flux_gate.md §4, rule (I)).
 /// `buildCfDivDelta` calls it with `scale = invV·α·A·dir` (its row coefficient), so its row is
@@ -459,16 +508,15 @@ inline void cfAppendFaceValueDelta(const AmrPoisson<3, Bits>& ap, std::vector<En
 /// the same order from both cells of the face (the cell on the − side first), so that both slots of
 /// a face hold the same number to the last bit. The caller gates the face: both cells regular.
 template <unsigned Bits, class Ent, class FluidFn>
-inline void cfAppendFaceDelta(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index i,
-                              Index j, int axis, int dir, double dist, double scale,
-                              FluidFn&& fluidOk, CfScheme scheme, const Ent& proto = Ent{}) {
-  const unsigned Li = ap.levelOf(i), Lj = ap.levelOf(j);
-  if (Li != Lj)
-    cfAppendFaceValueDelta(ap, out, (Lj > Li) ? j : i, (Lj > Li) ? i : j, axis, dist, scale,
-                           fluidOk, scheme, proto);
-  const Index lower = (dir > 0) ? i : j, upper = (dir > 0) ? j : i;
-  cfAppendSeamSplit(ap, out, lower, axis, +1, upper, scale, fluidOk, scheme, proto);
-  cfAppendSeamSplit(ap, out, upper, axis, -1, lower, scale, fluidOk, scheme, proto);
+inline void cfAppendFaceDelta(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& sw, CfRow<Ent>& row,
+                              const CfFace& f, double scale, FluidFn&& fluidOk, CfScheme scheme) {
+  if (ap.levelOf(f.i) != ap.levelOf(f.j))
+    cfAppendFaceValueDelta(ap, row, f, scale, fluidOk, scheme);
+  if (scheme != CfScheme::quadratic)
+    return;
+  const CfFace up = (f.dir > 0) ? f : f.reversed();
+  cfAppendSeamSplit(ap, sw, row, up, scale, fluidOk);
+  cfAppendSeamSplit(ap, sw, row, up.reversed(), scale, fluidOk);
 }
 
 template <class Ent, class Csr>
@@ -544,6 +592,7 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
   const Index n = t.numLeaves();
   std::vector<std::vector<detail::CompEnt>> per(static_cast<std::size_t>(n));
   if (scheme != CfScheme::standard) {
+    const detail::CfFaceSweep sw = detail::cfSweepFaces(ap, t);
     hostParFor(n, [&](Index i) {  // per[i]-disjoint (rung 1)
       if (!regularOk(i))
         return;
@@ -554,10 +603,9 @@ inline CfCompCsr buildCfDivDelta(const AmrPoisson<3, Bits>& ap, const BlockOctre
             if (!regularOk(j))
               return;
             const double scale = invV * alpha * area * static_cast<double>(dir);
-            detail::CompEnt proto;
-            proto.comp = static_cast<int8_t>(axis);
-            detail::cfAppendFaceDelta(ap, per[static_cast<std::size_t>(i)], i, j, axis, dir, dist,
-                                      scale, fluidOk, scheme, proto);
+            detail::CfRow<detail::CompEnt> row{per[static_cast<std::size_t>(i)],
+                                               {0, 0.0, static_cast<int8_t>(axis)}};
+            detail::cfAppendFaceDelta(ap, sw, row, {i, j, axis, dir, dist}, scale, fluidOk, scheme);
           });
     });
   }
@@ -617,21 +665,21 @@ inline std::array<CfCsr, 3> buildCfGradDelta(const AmrPoisson<3, Bits>& ap,
         return;
       const unsigned Li = t.level(i);
       const double invV = 1.0 / ap.cellVolume(i);
-      ap.forEachFaceFull(i,
-                         [&](Index j, int axis, int dir, double area, double dist, double alpha) {
-                           const unsigned Lj = ap.levelOf(j);  // ghost-safe
-                           // cfFace(i, j); regularOk(i) by the early-out. A closed face carries no
-                           // gradient.
-                           if (alpha <= 1e-12 || Lj == Li || !regularOk(j))
-                             return;
-                           const Index coarse = (Lj > Li) ? j : i;
-                           const Index fine = (Lj > Li) ? i : j;
-                           const double wC = (0.5 * ap.cellWidth(fine, axis)) / dist;
-                           const double scale = invV * area * static_cast<double>(dir) * wC;
-                           detail::cfAppendFaceStencil(
-                               ap, per[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)],
-                               coarse, fine, axis, scale, fluidOk, scheme);
-                         });
+      ap.forEachFaceFull(
+          i, [&](Index j, int axis, int dir, double area, double dist, double alpha) {
+            const unsigned Lj = ap.levelOf(j);  // ghost-safe
+            // cfFace(i, j); regularOk(i) by the early-out. A closed face carries no
+            // gradient.
+            if (alpha <= 1e-12 || Lj == Li || !regularOk(j))
+              return;
+            const Index coarse = (Lj > Li) ? j : i;
+            const Index fine = (Lj > Li) ? i : j;
+            const double wC = (0.5 * ap.cellWidth(fine, axis)) / dist;
+            const double scale = invV * area * static_cast<double>(dir) * wC;
+            detail::CfRow<detail::ScalarEnt> row{
+                per[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)], {}};
+            detail::cfAppendFaceStencil(ap, row, coarse, fine, axis, scale, fluidOk, scheme);
+          });
     });
   }
   std::array<CfCsr, 3> out;
@@ -673,12 +721,8 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
   // Rung 1, two-pass. forEachFaceFull is CELL-MAJOR, so leaf i owns the contiguous slot range
   // [slotBase[i], slotBase[i+1]): count the slots per leaf in parallel, then an INTEGER exclusive
   // scan (exact under any combination order) reproduces today's serial slot numbering exactly.
-  std::vector<Index> slotCnt(static_cast<std::size_t>(n), 0);
-  hostParFor(n, [&](Index i) {
-    Index c = 0;
-    ap.forEachFaceFull(i, [&](Index, int, int, double, double, double) { ++c; });
-    slotCnt[static_cast<std::size_t>(i)] = c;
-  });
+  const detail::CfFaceSweep sw = detail::cfSweepFaces(ap, t);
+  const std::vector<Index>& slotCnt = sw.numSlots;
   std::vector<Index> slotBase(static_cast<std::size_t>(n) + 1, 0);
   hostParScan(n, [&](Index i, Index& acc, bool final) {
     if (final)
@@ -703,9 +747,8 @@ inline CfUfDelta buildCfUfDelta(const AmrPoisson<3, Bits>& ap, const BlockOctree
     ap.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double dist, double) {
       if (regularOk(i) && regularOk(j)) {  // the face gate; regular ⇒ fluid
         const std::size_t before = vrow.size();
-        detail::CompEnt proto;
-        proto.comp = static_cast<int8_t>(axis);
-        detail::cfAppendFaceDelta(ap, vrow, i, j, axis, dir, dist, 1.0, fluidOk, scheme, proto);
+        detail::CfRow<detail::CompEnt> row{vrow, {0, 0.0, static_cast<int8_t>(axis)}};
+        detail::cfAppendFaceDelta(ap, sw, row, {i, j, axis, dir, dist}, 1.0, fluidOk, scheme);
         d.vel.start[static_cast<std::size_t>(slot) + 1] = static_cast<Index>(vrow.size() - before);
       }
       ++slot;

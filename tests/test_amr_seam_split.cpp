@@ -194,10 +194,11 @@ void crossTermNeedsOneLevel() {
       const int jump = m.lev[static_cast<std::size_t>(j)] - m.lev[static_cast<std::size_t>(i)];
       if (jump < 1)
         return;
-      std::vector<peclet::amr::detail::CompEnt> row;
-      peclet::amr::detail::cfAppendCrossTerm(m.ap, row, j, i, a, 1.0, fluid, CfScheme::quadratic);
+      std::vector<peclet::amr::detail::ScalarEnt> out;
+      peclet::amr::detail::CfRow<peclet::amr::detail::ScalarEnt> row{out, {}};
+      peclet::amr::detail::cfAppendCrossTerm(m.ap, row, j, i, a, 1.0, fluid);
       (jump == 1 ? one : two) += 1;
-      (jump == 1 ? oneWith : twoWith) += row.empty() ? 0 : 1;
+      (jump == 1 ? oneWith : twoWith) += out.empty() ? 0 : 1;
     });
   std::printf("  cross term at a jump of one level: %ld of %ld faces, of two levels: %ld of %ld\n",
               oneWith, one, twoWith, two);
