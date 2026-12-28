@@ -797,6 +797,7 @@ class AmrFlow {
     buildHostOperators(sdfFn, prof);
     GhostOverlay hov;
     GhostOverlaySampled hovS;
+    requireOnePartForGhost(sdfFn);
     buildProjectionOverlay(sdfFn, hov, hovS, prof);
     buildPressureHierarchy(sdfFn, prof);
 
@@ -965,6 +966,34 @@ class AmrFlow {
       mom_.build(sdfFn, /*idiag=*/rho_ / dt_, /*beta=*/betaPerAxis());
     }
     prof.phase("mom.build (SDF+cut stencils)");
+  }
+
+  /// The ghost projection solves the pressure of the largest part of the fluid and pins the rest
+  /// (findPocketCells). Between closed domain faces the rest may be a whole channel, so with two or
+  /// more parts AUTO takes the aperture projection and an explicit request throws. The parts are
+  /// those of the aperture geometry: a pocket that only the binary openness cuts off does not
+  /// count.
+  template <class SdfFn>
+  void requireOnePartForGhost(SdfFn& sdfFn) {
+    if (!ghostProj_ || !domain_.active())
+      return;
+    // The overlay reads no openness, and buildPressureHierarchy sets the one of the scheme taken.
+    pres_.buildOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
+    const int parts = labelFluidParts(pres_, [this](Index i) {
+                        return mom_.isFluid(i) && hasOpenFace(pres_, i);
+                      }).count;
+    if (parts < 2)
+      return;
+    const std::string what = "the solid cuts the fluid between the domain faces into " +
+                             std::to_string(parts) + " parts, and the ghost projection solves one";
+    if (ghostProjReq_ == 1)
+      throw std::runtime_error("amr ghost projection: " + what +
+                               "; use set_ghost_projection(False), which solves every part");
+    ghostProj_ = ghostSampled_ = false;
+    std::fprintf(stderr,
+                 "peclet::core AmrFlow: AUTO scheme took the aperture projection (%s). Select "
+                 "explicitly with setGhostProjection to silence this notice.\n",
+                 what.c_str());
   }
 
   /// The ghost-projection overlay (classic or sampled); AUTO may fall back to the aperture scheme.

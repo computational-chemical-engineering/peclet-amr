@@ -11,6 +11,7 @@
 //   cut at wall   a sphere that sticks out of a wall face, advection on
 //   graded        refined leaves in a lid corner, from the start and adapted during the run
 //   refusals      every combination §4.9 rules out raises and names the face
+//   AUTO          the aperture projection where the solid leaves two parts between closed faces
 //   failed setSolid  step refuses after it, and the next setSolid starts afresh
 //
 #include <algorithm>
@@ -438,6 +439,17 @@ void test_refusals() {
       },
       {"sealed inlet pocket", "'-x' 0.25"},
       [](const Vec<3>& x) { return std::fabs(x[0] - 0.5) - 0.13; });
+  // A plate along the channel leaves two parts; the ghost projection would drop one of them.
+  const Sdf plate = [](const Vec<3>& x) { return std::fabs(x[1] - 0.5) - 0.13; };
+  for (const bool sampled : {false, true})
+    refuses(
+        sampled ? "sampled band, two parts" : "ghost projection, two parts", box,
+        [&](AmrFlow<21>& f) {
+          walls(f);
+          f.setGhostProjection(true);
+          f.setGhostSampled(sampled);
+        },
+        {"into 2 parts", "set_ghost_projection(False)"}, plate);
   const Sdf atWall = [](const Vec<3>& x) { return std::hypot(x[0] - 0.5, x[1] - 0.2) - 0.11; };
   refuses(
       "explicit ghost projection", box,
@@ -490,6 +502,44 @@ void test_refusals() {
       "%.3f, unbalanced velocity refused %d\n",
       type, before, after, flux);
   PECLET_AMR_CHECK(type && flux && after > 2.0 * before);
+}
+
+/// With a plate along a channel AUTO is the aperture projection, and both halves flow. The same
+/// solid leaves AUTO on the ghost projection where the fluid is one part: in a box periodic across
+/// the plate, and with walls when the plate has a gap.
+/// The force has a part across the plate, which only the pressure of each half can balance.
+void test_auto_projection() {
+  const BO t(IVec<3>{16, 16, 8}, 0);
+  const Sdf plate = [](const Vec<3>& x) { return std::fabs(x[1] - 0.5) - 0.13; };
+  const Sdf gap = [&](const Vec<3>& x) { return std::max(plate(x), std::fabs(x[0] - 0.5) - 0.2); };
+  const auto flow = [&](int ghost, bool walls, const Sdf& solid) {
+    AmrFlow<21> f;
+    configure(f, t, 1.0 / 16, 0.1, 0.05);
+    f.setBodyForce(1.0, 0.5, 0.0);
+    if (ghost >= 0)
+      f.setGhostProjection(ghost > 0);
+    if (walls)
+      for (const int face : {kYlo, kYhi})
+        f.setDomainBc(face, kWall);
+    f.setSolid(solid);
+    march(f, 5);
+    return fieldsOf(f);
+  };
+  const Fields both = flow(-1, true, plate);
+  const bool aperture = sameBits(both, flow(0, true, plate));
+  double upper = 0.0;
+  for (Index i = 0; i < t.numLeaves(); ++i)
+    if (t.bounds(i)[0][1] >= 8)
+      upper = std::max(upper, both[0][static_cast<std::size_t>(i)]);
+  const double umax = maxAbs(both[0]);
+  const bool periodic = sameBits(flow(-1, false, plate), flow(1, false, plate));
+  const bool open = sameBits(flow(-1, true, gap), flow(1, true, gap));
+  std::printf(
+      "[domain_bc] AUTO projection: two parts = aperture %d (max u %.3e, upper half %.3e); one "
+      "part = ghost, periodic %d, plate with a gap %d\n",
+      aperture, umax, upper, periodic, open);
+  PECLET_AMR_CHECK(aperture && periodic && open);
+  PECLET_AMR_CHECK(std::fabs(upper - umax) <= 1e-9 * umax);
 }
 
 /// A setSolid that throws leaves no operator: step refuses instead of running on a half-built one,
@@ -548,6 +598,7 @@ int main(int argc, char** argv) {
   test_cut_at_wall();
   test_graded();
   test_refusals();
+  test_auto_projection();
   test_failed_set_solid();
   Kokkos::finalize();
   PECLET_AMR_RETURN_TEST_RESULT();

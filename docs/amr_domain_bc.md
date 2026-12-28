@@ -218,6 +218,7 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
   bit. A part whose prescribed fluxes do not balance is rejected ("sealed inlet pocket", flow's rule).
   - Not built: open faces (WO4). A part that touches one has no free constant and must be left out of the labels.
   - Not covered: more than one rank. The labels are not joined across blocks, and a distributed solve still removes one mean.
+  - The ghost projection solves one part only, see §4.6.
 - **Bottom solver**: flow allows the automatic agglomerated bottom only for the singular operator, since its divergence floor
   rose from 8e-8 to 2e-5 on a 128×32×32 inflow/outflow channel, "suspected float round-off" [R]. amr's operators are FP64 and
   `AmgBottom` handles an anchored operator [R]. **Allow it here**, subject to gate G9. If G9 fails, take flow's rule.
@@ -228,6 +229,12 @@ Allowed if no overlay row of a cut cell reaches a domain ghost within ±2 cells.
 band violation; the existing handling follows: AUTO falls back to the aperture projection with a notice, an explicit
 request throws. On a sphere at finite Re the two projections differ by 0.24 % [R]. The mixed-level sampled band refuses any
 chain or cloud that touches a domain face. `findPocketCells` must skip neighbors `j ≥ n`.
+
+**Two or more parts.** The ghost projection solves the pressure of the largest part and pins the rest (`findPocketCells`). Between
+closed faces the rest may be a whole channel, which then flows without a pressure. Therefore, with a closed face and two or more
+connected parts (§4.5, counted on the aperture openness, parts with at least one fluid cell), AUTO takes the aperture projection with
+a notice (also when the sampled band was asked for), and an explicit request throws and names `set_ghost_projection(False)`. Unchanged: a pocket that only
+the binary openness cuts off inside one connected part is pinned, and so are the smaller parts of a fully periodic box.
 
 ### 4.7 Preconditioners and distributed stages
 
