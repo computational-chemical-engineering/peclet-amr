@@ -53,6 +53,8 @@ endforeach()
 # amr_flow_solver    the device AmrFlow step vs the host oracle + analytic solutions
 # amr_stability_guard  no face-acceleration kick: seeded-checkerboard growth + dt-independent steady
 #                    state (flow doc/collocated_varrho_forces.md §7.6; suite-wide register)
+# amr_stability_guard_domain  the same with walls and slip planes on all six faces (gate G6)
+# amr_domain_orders  orders of a manufactured steady Stokes flow in a no-slip box (gate G5)
 foreach(t IN ITEMS block_octree_view amr_fv_op amr_assembly amr_momentum_assembly amr_facegeom
                    amr_multigrid amr_domain_poisson amr_domain_bc amr_mg_lift amr_mg_bottom amr_fv_openness amr_kappa_restrict
                    amr_kappa_dirichlet
@@ -60,6 +62,14 @@ foreach(t IN ITEMS block_octree_view amr_fv_op amr_assembly amr_momentum_assembl
   _amr_test_exe(test_${t})
   peclet_amr_add_test(${t} test_${t})
 endforeach()
+# Each takes minutes: `bench`.
+_amr_test_exe(test_amr_domain_orders)
+# The patched mesh of G5 takes hours and is run by hand (`test_amr_domain_orders patch`).
+peclet_amr_add_test(amr_domain_orders test_amr_domain_orders ARGS uniform check LABELS bench)
+peclet_amr_add_test(amr_stability_guard_domain test_amr_stability_guard ARGS domain LABELS bench)
+# Lid cavity with a refined lid corner against a uniform fine run: built, not registered (over a
+# minute); run build/tests/study_amr_domain_cavity.
+_amr_test_exe(study_amr_domain_cavity)
 
 # ---- measurement studies (label `bench`: printed tables, no correctness gate) ---------------------
 # study_amr_ghost_apriori      a-priori defect study for the collocated projection (ghost port step 0)

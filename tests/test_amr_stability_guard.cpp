@@ -46,6 +46,14 @@
 // dt switch: setDt -> setSolid -> setVelocity/setPressure); the stopping test is the same, so a
 // dt-dependent fixed point still moves the state and fails the comparison.
 //
+// CLOSED DOMAIN FACES (run with the argument `domain`, ctest `amr_stability_guard_domain`; gate G6
+// of docs/amr_domain_bc.md): the same G2 and G3 with all six faces walls, or all six slip planes,
+// under both wall-pressure rules, dt up to 1e4, with one more mesh whose refined patch lies against
+// a wall. G3 compares dt in {1, 100, 1e4} to 1e-8. In a walled box the lid (+y, speed 1e-2) drives
+// the flow: a uniform force alone leaves a walled box at rest, where a relative measure has no
+// scale. With slip planes only the sphere meshes have a steady flow. The box mean is not conserved
+// there and is not gated.
+//
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -75,10 +83,15 @@ constexpr double kSolveTol = 1e-12;  // momentum + pressure relative tolerance (
 constexpr int kG2Steps = 100;
 constexpr int kG3MaxSteps = 20000;
 
+enum class Faces { periodic, walls, slip };
+
 struct Config {
   std::string name;
   bool refined;
   bool solid;
+  Faces faces = Faces::periodic;
+  const char* rule = "linear";  // wall pressure; acts at closed faces only
+  bool wallPatch = false;       // the refined patch lies against the -x face
 };
 
 // The sphere: centre of the box, radius 2.3 (uniform 8^3) / 3.3 (the 16^3-finest refined mesh).
@@ -102,12 +115,14 @@ BO buildMesh(const Config& cfg) {
   if (cfg.solid) {
     refineToSdf(t, geo, sphereOf(cfg), 0, 2.0);  // the cut band at the finest level
   } else {
-    // One refined region: the block [4, 12)^3 at the finest level, 2:1 seams on its six faces.
+    // One refined region: the block [4, 12)^3 at the finest level, 2:1 seams on its six faces;
+    // shifted to [0, 8) in x, it lies against the -x face.
+    const double x0 = cfg.wallPatch ? 0.0 : 4.0;
     refineToSdf(
         t, geo,
-        [](const Vec<3>& p) {
+        [x0](const Vec<3>& p) {
           const bool in =
-              p[0] >= 4 && p[0] < 12 && p[1] >= 4 && p[1] < 12 && p[2] >= 4 && p[2] < 12;
+              p[0] >= x0 && p[0] < x0 + 8 && p[1] >= 4 && p[1] < 12 && p[2] >= 4 && p[2] < 12;
           return in ? 0.0 : 1e3;
         },
         0, 0.0);
@@ -127,6 +142,13 @@ void initFlow(Flow& f, const BO& t, const Config& cfg, double dt) {
   // just translate uniformly.
   if (cfg.solid)
     f.setBodyForce(1e-2, 0.0, 0.0);
+  if (cfg.faces != Faces::periodic) {
+    for (int k = 0; k < 6; ++k)
+      f.setDomainBc(k, cfg.faces == Faces::walls ? DomainBcType::Wall : DomainBcType::Slip);
+    if (cfg.faces == Faces::walls)
+      f.setDomainBc(3, DomainBcType::Inflow, Vec<3>{1e-2, 0.0, 0.0});  // the lid, +y
+    f.setWallPressure(cfg.rule);
+  }
   if (cfg.solid)
     f.setSolid(sphereOf(cfg));
   else
@@ -284,9 +306,9 @@ int marchToSteady(Flow& f) {
   return -1;
 }
 
-bool runG3(const Config& cfg) {
+bool runG3(const Config& cfg, const std::array<double, 3>& dts = {1.0, 10.0, 100.0},
+           double tol = 1e-9) {
   BO t = buildMesh(cfg);
-  const std::array<double, 3> dts{1.0, 10.0, 100.0};
   std::array<std::vector<double>, 3> us;
   Flow f;
   initFlow(f, t, cfg, dts[0]);
@@ -296,7 +318,10 @@ bool runG3(const Config& cfg) {
       const auto p = f.pressure();
       std::array<std::vector<double>, 3> u{f.velocity(0), f.velocity(1), f.velocity(2)};
       f.setDt(dts[k]);
-      f.setSolid(sphereOf(cfg));
+      if (cfg.solid)
+        f.setSolid(sphereOf(cfg));
+      else
+        f.setSolid([](const Vec<3>&) { return 1e3; });
       f.setPressure(p);
       for (int c = 0; c < 3; ++c)
         f.setVelocity(c, u[static_cast<std::size_t>(c)]);
@@ -315,7 +340,7 @@ bool runG3(const Config& cfg) {
       double d = 0;
       for (std::size_t i = 0; i < us[a].size(); ++i)
         d = maxAbs(d, us[a][i] - us[b][i]);
-      const bool pass = std::isfinite(d) && std::isfinite(m) && d <= 1e-9 * m;
+      const bool pass = std::isfinite(d) && std::isfinite(m) && d <= tol * m;
       std::printf("[G3] %-14s max|u(dt=%g) - u(dt=%g)| / max|u| = %.3e  %s\n", cfg.name.c_str(),
                   dts[a], dts[b], d / m, pass ? "ok" : "FAIL");
       ok = ok && pass;
@@ -374,11 +399,35 @@ bool runG4() {
   return ok;
 }
 
+// G6: G2 and G3 with closed domain faces.
+bool runDomain() {
+  bool ok = true;
+  for (const Faces faces : {Faces::walls, Faces::slip})
+    for (const char* rule : {"linear", "copy"}) {
+      const std::string tag = std::string(faces == Faces::walls ? "walls " : "slip ") + rule + " ";
+      const std::array<Config, 5> cfgs{
+          Config{tag + "uniform/fluid", false, false, faces, rule},
+          Config{tag + "uniform/sphere", false, true, faces, rule},
+          Config{tag + "refined/fluid", true, false, faces, rule},
+          Config{tag + "refined/sphere", true, true, faces, rule},
+          Config{tag + "refined/at-wall", true, false, faces, rule, true}};
+      for (const auto& cfg : cfgs)
+        for (double dt : {0.1, 1.0, 10.0, 100.0, 1e3, 1e4})
+          ok = runG2(cfg, dt) && ok;
+      for (const auto& cfg : cfgs)
+        if (cfg.solid || faces == Faces::walls)
+          ok = runG3(cfg, {1.0, 100.0, 1e4}, 1e-8) && ok;
+    }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   Kokkos::initialize(argc, argv);
-  {
+  if (argc > 1 && std::string(argv[1]) == "domain") {
+    PECLET_AMR_CHECK(runDomain());
+  } else {
     const std::array<Config, 4> cfgs{
         Config{"uniform/fluid", false, false}, Config{"uniform/sphere", false, true},
         Config{"refined/fluid", true, false}, Config{"refined/sphere", true, true}};

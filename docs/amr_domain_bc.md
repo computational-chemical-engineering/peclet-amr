@@ -309,6 +309,36 @@ domain faces; `set_domain_bc_profile` until WO6; more than one rank until WO5.
 - `outflow` and `pressure` raise until WO4. A `Flow` on a `DistributedOctree` with a closed face raises at any rank count until WO5.
 - Not covered here: orders of accuracy, large time steps and graded meshes with a manufactured solution (G5, G6 in WO3); GPU (WO7).
 
+### 4.11 As built (WO3): orders, stability, a refined lid corner
+
+One rank, one thread. **G5** (`tests/test_amr_domain_orders.cpp`): `u = sin²πx sin 2πy`, `v = −sin 2πx sin²πy`,
+`p = cos(πx+0.4) cos(πy+0.7)`, walls on ±x, ±y, periodic along z, `μ = ρ = 1`, N = 32, 64, 128. `Flow` has a uniform body force
+only, so the force per cell goes in through the state, `uⁿ + (dt/ρ) f` before each step, which is the same right-hand side. The
+C/F correction of the viscous operator also reads `uⁿ`, so the patched mesh runs outer iterations. The two routes agree for a
+uniform force (du/U 5e-13 uniform, 3e-8 patch).
+
+| mesh, wall rule | order of `u` (L2) | order of `p` (L2) |
+|---|---|---|
+| uniform, `linear` | 2.001, 2.000 (≥ 1.9) | 1.995, 1.998 (≥ 1.8) |
+| uniform, `copy` | 2.001, 2.000 (≥ 1.9) | 1.59, 1.55 (≥ 0.9) |
+| patch at a wall, `linear` | 1.977, 1.982 (≥ 1.8) | not gated, not steady |
+| patch at a wall, `copy` | 1.975, 1.981 (≥ 1.8) | not gated, not steady |
+
+The pressure keeps a slow algebraic tail on every mesh. With `copy` on the uniform mesh it moves the orders (1.52, 1.79 after up to
+330 steps instead of 100). On the patched mesh it is large: at N = 32 the `p` error rose from 0.092 after 500 steps to 0.133 after
+2800, against 0.008 on the uniform mesh, while `u` moved by 1 %. This is the seam defect of the pressure §4.1 names. The ctest runs
+the uniform meshes; the patched one takes hours and is run by hand.
+
+**G6** (`amr_stability_guard_domain`): walls and slip, both rules, five meshes (one with the refined patch against a wall),
+`ν dt/h²` from 0.1 to 1e4. All 120 perturbation runs decay: after 100 steps at most 0.097 of the initial pressure norm and 0.047 of
+the initial velocity, and the mean factor per step over steps 50-100 is at most 0.990. The steady states for `ν dt/h²` = 1, 100,
+1e4 differ by at most 3.4e-12 of `max |u|` (limit 1e-8). A walled box under a uniform force alone is at rest, so the wall cases are
+driven by the lid. With a sphere close to the walls AUTO takes the aperture projection (§4.6).
+
+**Cavity with a refined lid corner** (`tests/study_amr_domain_cavity.cpp`, Re = 100, `linear`): 32 cells with the corner
+x, y > 3/4 one level finer against uniform 64. In the corner the difference in (u, v)/U is 3.1e-3 (L2), 6.1e-3 (max), against
+2.5e-2 and 8.2e-2 for uniform 32; in the rest of the box both give 5.1e-3 (L2) and 5.3e-2 (max).
+
 ## 5. Changes per file
 
 | File (`include/peclet/amr/`) | Change |
