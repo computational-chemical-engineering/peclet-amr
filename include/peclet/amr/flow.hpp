@@ -873,6 +873,7 @@ class AmrFlow {
   /// nullspace.
   template <class SdfFn>
   void buildPressureHierarchy(SdfFn& sdfFn, SetupProfiler& prof) {
+    presMG_.setOrigin(origin_);  // as pres_ (the distributed hierarchy reads it from the octree)
     if (ghostProj_) {
       // Ghost projection: the pressure geometry is the BINARY openness on the unchanged MG
       // rails; the closure physics lives in the overlay (built above). Sampled mode: the

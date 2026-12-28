@@ -218,6 +218,17 @@ if(PECLET_AMR_BUILD_TESTS)
       set_tests_properties(python_amr_seam_records_np${_np} PROPERTIES LABELS "mpi;python"
         ENVIRONMENT "${_py_env};PECLET_AMR_TEST_NP=${_np};OMP_NUM_THREADS=1")
     endforeach()
+    # The octree and the solid shifted together give the same flow, on one rank and on two.
+    add_test(NAME python_origin_shift
+             COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/test_origin_shift.py")
+    set_tests_properties(python_origin_shift PROPERTIES LABELS "python"
+      ENVIRONMENT "${_py_env};PECLET_AMR_TEST_NP=1;OMP_NUM_THREADS=1")
+    add_test(NAME python_origin_shift_np2
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/test_origin_shift.py"
+                     ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(python_origin_shift_np2 PROPERTIES LABELS "mpi;python"
+      ENVIRONMENT "${_py_env};PECLET_AMR_TEST_NP=2;OMP_NUM_THREADS=1")
     # The binding refuses a NaN/Inf or inadmissible argument with ValueError naming the parameter,
     # and a valid one still passes (python/amr_bindings_checks.hpp). Table-driven pytest, one rank.
     add_test(NAME python_input_validation

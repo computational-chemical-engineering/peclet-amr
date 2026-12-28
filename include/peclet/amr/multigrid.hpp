@@ -128,6 +128,10 @@ class Multigrid {
   /// the sweeps, `Agglomerated` forces the exact bottom.
   enum class Bottom { Auto, Smoother, Agglomerated };
 
+  /// World position of the box's lower corner (default 0). The openness builds sample their
+  /// callable in world coordinates, so set it before them; it is kept for later builds.
+  void setOrigin(const Vec<Dim>& origin) { origin_ = origin; }
+
   /// Build + upload the hierarchy from a finest octree (uniform coarsening), openness-
   /// free. `h0` is the finest spacing (every level shares it; a coarse leaf's higher
   /// `level` encodes its width).
@@ -167,6 +171,7 @@ class Multigrid {
     bottomExtent_ = bottomExtent;
     hmg_ = std::make_unique<AmrMultigrid<Dim, Bits>>();
     hmg_->build(finest, h0, liftRoot, bottomExtent);
+    hmg_->setOrigin(origin_);
     hmg_->setOpenness(std::forward<OpenFn>(openFn));
     hmg_->setPeriodic(periodic);          // non-periodic ⇒ homogeneous Dirichlet domain walls
     hmg_->setImmersedWall(immersedWall);  // true ⇒ velocity operator (solid faces = no-slip walls)
@@ -586,6 +591,7 @@ class Multigrid {
   // lifetime of this object.
   std::unique_ptr<AmrMultigrid<Dim, Bits>> hmg_;
   std::vector<Level> levels_;
+  Vec<Dim> origin_{};           // lower corner of the box, where the openness is sampled
   bool kappaRestrict_ = false;  // default: plain volume-average restriction
   bool removeMean_ = false;     // default off; per-level nullspace projection for singular MG-PCG
   Bottom bottomKind_ = Bottom::Auto;

@@ -717,6 +717,13 @@ class AmrMultigrid {
     }
   }
 
+  /// World position of the box's lower corner, on every level: `setOpenness` samples its geometry
+  /// callable there. Call between build() and setOpenness().
+  void setOrigin(const Vec<Dim>& o) {
+    for (auto& op : ops_)
+      op.setOrigin(o);
+  }
+
   std::size_t numLevels() const { return levels_.size(); }
   const AmrPoisson<Dim, Bits>& op(std::size_t L = 0) const { return ops_[L]; }
 

@@ -143,6 +143,7 @@ class AmrFlow {
     pres_.init(*t_, h0_);
     pres_.setOrigin(origin_);
     presMG_.build(*t_, h0_);
+    presMG_.setOrigin(origin_);
     // Resolve the projection mode (mirrors the device AmrFlow). DEFAULT = AUTO: the ghost
     // (fluid-only) projection, falling back to the aperture with a stderr notice on a
     // band-margin violation; explicit setGhostProjection(true) keeps the hard throw.
