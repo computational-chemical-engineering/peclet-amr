@@ -3,7 +3,7 @@
 //
 //  (S-G10) D and the uf overlay of the builders equal an INDEPENDENT assembly, entry by entry, on a
 //          box, a staircase, a one-cell middle level and random three-level meshes, with and
-//          without withheld cells and solid samples (seam_rules.hpp).
+//          without withheld cells, solid samples and closed faces (seam_rules.hpp).
 //  (S-G11) The source of the odd-even pressure mode at a straight seam: y^T D U for a smooth
 //          solenoidal U, with y the two null vectors of D^T at such a seam. An error there of
 //          O(h^2) per area gives an O(1) pressure error, because D weighs that mode with h^2 only.
@@ -132,20 +132,36 @@ void entryByEntry() {
               "S-G10", "gates", "leaves", "uf", "h D");
   for (auto& c : cases) {
     Mesh& m = c.m;
-    for (int gates = 0; gates < 2; ++gates) {
+    for (int gates = 0; gates < 3; ++gates) {
       if (gates == 1)  // withheld cells and solid samples
         for (std::size_t i = 0; i < m.lo.size(); ++i) {
           m.fluid[i] = hashPos(m.lo[i], 77) % 40 != 0;
           m.regular[i] = m.fluid[i] && hashPos(m.lo[i], 78) % 15 != 0;
         }
       m.ap.init(m.t, m.h0);
+      if (gates == 2) {  // and closed or nearly closed faces, one value per face position
+        m.open = [](const P3& c, int a) {
+          return hashPos(c, 79 + static_cast<std::uint64_t>(a)) % 25 == 0 ? 0.3 : 0.9;
+        };
+        m.ap.buildOpenness([&m](const Vec<3>& x, int a) {
+          P3 q{};
+          for (int d = 0; d < 3; ++d) {
+            const long k = std::lround(2.0 * x[d] / m.h0[d]);
+            q[static_cast<std::size_t>(d)] = ((k % (2 * m.N)) + 2 * m.N) % (2 * m.N);
+          }
+          return m.open(q, a);
+        });
+      }
       Rules R{m};
       const auto e = compare(m, R);
       const Census& n = R.n;
       std::printf("  %-24s %-9s %8lld | %9.2e %9.2e | %ld/%ld  %ld/%ld/%ld/%ld  %ld/%ld/%ld\n",
-                  c.name, gates ? "withheld" : "open", static_cast<long long>(m.t.numLeaves()),
-                  e[0], e[1], n.cross, n.noCross, n.central, n.oneSided, n.kids, n.none, n.same,
-                  n.middle, n.twoSided);
+                  c.name,
+                  gates == 0   ? "open"
+                  : gates == 1 ? "withheld"
+                               : "+ closed",
+                  static_cast<long long>(m.t.numLeaves()), e[0], e[1], n.cross, n.noCross,
+                  n.central, n.oneSided, n.kids, n.none, n.same, n.middle, n.twoSided);
       PECLET_AMR_CHECK(e[0] <= 1e-13);
       PECLET_AMR_CHECK(e[1] <= 1e-13);
       all.cross += n.cross, all.noCross += n.noCross, all.central += n.central;

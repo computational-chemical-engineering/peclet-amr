@@ -226,6 +226,19 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
   }
 }
 
+/// Whether the face of a sampled cube on side `dir` of axis `t` is open (≥ 0.5), seen from inside
+/// the cube: every child that touches the face, where the sample is the mean of the children.
+template <unsigned Bits>
+inline bool cfSampleFaceOpen(const AmrPoisson<3, Bits>& ap, const CfSample& s, int t, int dir) {
+  if (s.n == 1)
+    return ap.faceOpenness(s.cell[0], t, dir) >= 0.5;
+  for (int oct = 0; oct < 8; ++oct)
+    if (((oct >> t) & 1) == (dir > 0 ? 1 : 0) &&
+        ap.faceOpenness(s.cell[static_cast<std::size_t>(oct)], t, dir) < 0.5)
+      return false;
+  return true;
+}
+
 /// The cross term of the coarse value at the fine cell's tangential position (t1, t2 the two axes
 /// other than `axis`, dt1 and dt2 the offsets of cfAppendStencil), ×`scale`:
 ///
@@ -237,7 +250,9 @@ inline void cfAppendStencil(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out
 /// (docs/amr_seam_tangential_split.md). In the FACE VALUE only (D, uf, G), not in the diffusion
 /// (buildCfLapDelta) and not in the advected value (seam_recon.hpp), which use cfAppendStencil.
 ///
-/// The four diagonal samples are taken like the tangential ones. One missing sample: no cross term.
+/// The four diagonal samples are taken like the tangential ones. Two routes of two faces lead from
+/// C to a diagonal D; ALL FOUR faces must have openness ≥ 0.5 (the first of each route seen from C,
+/// the second from D). One missing sample or closed face: no cross term, the value without it.
 template <unsigned Bits, class Ent, class FluidFn>
 inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& out, Index coarse,
                               Index fine, int axis, double scale, FluidFn&& fluidOk,
@@ -256,7 +271,8 @@ inline void cfAppendCrossTerm(const AmrPoisson<3, Bits>& ap, std::vector<Ent>& o
     lo[t2] += s2 * sc;
     CfSample& d = diag[static_cast<std::size_t>(k)];
     d = cfSampleCube(ap, lo, Lc, fluidOk);
-    if (!d.ok())
+    if (!d.ok() || ap.faceOpenness(coarse, t1, s1) < 0.5 || ap.faceOpenness(coarse, t2, s2) < 0.5 ||
+        !cfSampleFaceOpen(ap, d, t1, -s1) || !cfSampleFaceOpen(ap, d, t2, -s2))
       return;
   }
   // dt/H = ±1/4 on each axis: the fine cell is one of the two halves of the coarse one.
