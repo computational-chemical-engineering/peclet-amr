@@ -278,7 +278,8 @@ double solveError(const Problem& p, Index n, Mesh kind, bool quad) {
   if (quad) {
     setDev(mg.b(0), rhs);
     Kokkos::deep_copy(mg.x(0), 0.0);
-    // The deferred correction gains a factor 0.66 per pass at worst (mixed faces, patch at the walls).
+    // The deferred correction gains a factor 0.66 per pass at worst (mixed faces, patch at the
+    // walls).
     const double r = mg.solveQuad(/*outer=*/120);
     PECLET_AMR_CHECK(p.singular || r < 1e-9 * std::sqrt(b2));
     x = down(mg.x(0));
