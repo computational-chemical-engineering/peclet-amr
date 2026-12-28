@@ -4,7 +4,9 @@ docs/amr_seam_tangential_split.md).
 The normal velocity on the x sides of the patch has u_yz != 0 of one sign, which the 2D driver
 (amr_seam_pressure_steady.py) cannot have. The steady state is found with Anderson acceleration of the time step.
 
-args: PATCH(box|ball|none) N(coarse cells per side) maxsteps
+The march starts from the exact fields; it stops when the pressure moves less than TOL (L2) per step.
+
+args: PATCH(box|ball|none) N(coarse cells per side) maxsteps [TOL]
 """
 import sys
 import time
@@ -13,7 +15,7 @@ import numpy as np
 from peclet import amr
 
 patch, N, smax = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-dt, DEPTH, TOL = 0.1, 20, 1e-7
+dt, DEPTH, TOL = 0.1, 20, float(sys.argv[4]) if len(sys.argv) > 4 else 1e-7
 m = 1 if patch == "none" else 2
 o = amr.Octree([m * N] * 3, lmax=m - 1, extent=[1.0] * 3)
 
@@ -68,7 +70,7 @@ def step(w):
 
 t0 = time.time()
 W = np.tile(np.sqrt(V), 4)
-x, dG, dR, last = np.zeros(4 * n), [], [], None
+x, dG, dR, last = np.concatenate([a - (V * a).sum() for a in ue + [pe]]), [], [], None
 for it in range(1, smax + 1):
     g = step(x)
     r = g - x
