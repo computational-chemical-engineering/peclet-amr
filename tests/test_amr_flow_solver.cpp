@@ -1150,7 +1150,7 @@ void test_sdf_samples() {
   const double galerkin = samplesPerLeaf(false), staircase = samplesPerLeaf(true);
   std::printf("[flow] SDF samples per leaf: %.1f (staircase velocity-MG %.1f)\n", galerkin,
               staircase);
-  PECLET_AMR_CHECK(galerkin <= 25.0);
+  PECLET_AMR_CHECK(galerkin <= 13.0);
   PECLET_AMR_CHECK(staircase == galerkin + 64.0);
 }
 

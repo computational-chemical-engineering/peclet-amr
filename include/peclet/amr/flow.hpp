@@ -491,7 +491,8 @@ class AmrFlow {
     return b;
   }
   /// Per-axis sub-samples of the volume fraction in setSolid: only the staircase velocity
-  /// multigrid reads it, and it costs 64 SDF samples per leaf (the rest of setSolid needs ~25).
+  /// multigrid reads it, and it costs 64 SDF samples per leaf (the rest of setSolid takes 13 with
+  /// the ghost projection).
   int kappaSamples() const { return momMGon_ && useStaircaseMG_ ? 4 : 0; }
   void setDensity(double rho) { rho_ = rho; }
   void setViscosity(double mu) { mu_ = mu; }
@@ -984,14 +985,15 @@ class AmrFlow {
 
   /// The pressure hierarchy on the openness `openFn`. D1: it has to be the DISTRIBUTED one when a
   /// seam is installed — gpOp0() reads presMGD_ whenever dist_ is set, so building presMG_ there
-  /// left the ghost solver pointing at an empty operator.
+  /// left the ghost solver pointing at an empty operator. One rank: pres_ already holds this
+  /// openness, so the geometry is not sampled again.
   template <class OpenFn>
   void buildPressureMG(const OpenFn& openFn) {
     if (dist_)
       presMGD_.build(*dist_, h0_, openFn, &dhalo_, /*liftRoot=*/true, presBottomExtent_);
     else
-      presMG_.build(*t_, h0_, openFn, domain_.conditions().pressureFaces(), /*immersedWall=*/false,
-                    /*liftRoot=*/true, presBottomExtent_);
+      presMG_.buildRaw(*t_, h0_, pres_.leafOpenness(), domain_.conditions().pressureFaces(),
+                       /*liftRoot=*/true, presBottomExtent_);
   }
 
   /// The static cut-cell momentum operator: device-assembled, or host-assembled when the cells have
@@ -2262,8 +2264,8 @@ class AmrFlow {
       // sweep's explicit periodicNeighbor probes, so the full build runs ONCE after the fixpoint
       // instead of once per round.
       if (!ghostSampled_)
-        mom_.build(sdfFn, rho_ / dt_, beta,
-                   kappaSamples());  // ±1 probes (also fills the extended sdfC/fluid)
+        // ±1 probes (also fills the extended sdfC/fluid)
+        mom_.build(sdfFn, rho_ / dt_, beta, kappaSamples());
       // FaceGeom probes: the full face enumeration + the SOU upstream-of-upwind ±2 reach.
       // Host-parallel since the F1 resolution (miss registration is mutex-guarded and the miss
       // SET is order-canonical — see LeafHalo::resolve); pure discovery, results discarded.
@@ -2317,8 +2319,8 @@ class AmrFlow {
                    rounds, (long long)dhalo_.numGhosts());
     installGhostMeta();
     if (ghostSampled_)
-      mom_.build(sdfFn, rho_ / dt_, beta,
-                 kappaSamples());  // once, every coord it probes already resolved
+      // once, every coord it probes already resolved
+      mom_.build(sdfFn, rho_ / dt_, beta, kappaSamples());
     dhalo_.finalize();
     nExt_ = dhalo_.extendedSize();
     dhex_.init(dhalo_);

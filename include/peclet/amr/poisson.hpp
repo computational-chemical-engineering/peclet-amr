@@ -173,6 +173,10 @@ class AmrPoisson {
 
   bool hasOpenness() const { return hasOpen_; }
   const std::vector<double>& opennessRaw() const { return alpha_; }
+  /// The rows of the leaves alone, without those of ghosts.
+  std::vector<double> leafOpenness() const {
+    return {alpha_.begin(), alpha_.begin() + static_cast<std::ptrdiff_t>(numLeaves()) * kFaces};
+  }
   void setOpennessRaw(std::vector<double> a) {
     alpha_ = std::move(a);
     hasOpen_ = true;
