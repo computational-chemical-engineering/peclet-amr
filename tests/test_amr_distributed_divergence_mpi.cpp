@@ -4,8 +4,8 @@
 //               DistributedOctree the aperture projection still removes one pressure constant for
 //               both (docs/amr_domain_bc.md §4.5), and the pressure solve diverges, at np = 1 too
 //   one NaN     a velocity that is not finite in one cell of one rank
-//   steady      channel flow, 2000 steps, most of them at the steady state, where the pressure
-//               solve starts from round-off: no throw
+//   steady      channel flow, 2000 steps (400 with several ranks on a GPU), most of
+//               them at the steady state, where the pressure solve starts from round-off: no throw
 // A rank that throws alone would leave the others in a collective, hence the ctest TIMEOUT.
 #include <mpi.h>
 
@@ -125,7 +125,13 @@ void run() {
   f.setMomentumTol(1e-14);
   setUp(f, small, 0.2, [](const Vec<3>& x) { return 0.3 - std::fabs(x[1] - 0.53); });
   std::string message;
-  const int half = 1000;  // steps; steady after about 100
+  // Steady after about 100 steps. Several ranks on one GPU march less: with 2000 steps the test
+  // takes 325 s at np = 2, against 14 s at np = 1.
+  const bool gpu =
+      !Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, Kokkos::HostSpace>::accessible;
+  int ranks = 1;
+  MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+  const int half = gpu && ranks > 1 ? 200 : 1000;  // steps
   const int early = stepOfThrow(f, half, 60, message);
   const std::vector<double> before = f.velocity(0);
   const int late = early > 0 ? early : stepOfThrow(f, half, 60, message);
