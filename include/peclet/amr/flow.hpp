@@ -490,6 +490,9 @@ class AmrFlow {
       b[d] = mu_ / (h0_[d] * h0_[d]);
     return b;
   }
+  /// Per-axis sub-samples of the volume fraction in setSolid: only the staircase velocity
+  /// multigrid reads it, and it costs 64 SDF samples per leaf (the rest of setSolid needs ~25).
+  int kappaSamples() const { return momMGon_ && useStaircaseMG_ ? 4 : 0; }
   void setDensity(double rho) { rho_ = rho; }
   void setViscosity(double mu) { mu_ = mu; }
   void setDt(double dt) { dt_ = dt; }
@@ -823,7 +826,7 @@ class AmrFlow {
       // Krylov vectors need the slots; nothing refreshes them.
       momSolver_.setDistributed({}, {}, domain_.active() ? nExt_ : 0);
       pcg_.setDistributed({}, {}, 0);
-      mom_.build(sdfFn, /*idiag=*/rho_ / dt_, /*beta=*/betaPerAxis());
+      mom_.build(sdfFn, /*idiag=*/rho_ / dt_, /*beta=*/betaPerAxis(), kappaSamples());
     }
     prof.phase("mom.build (SDF+cut stencils)");
   }
@@ -2259,7 +2262,8 @@ class AmrFlow {
       // sweep's explicit periodicNeighbor probes, so the full build runs ONCE after the fixpoint
       // instead of once per round.
       if (!ghostSampled_)
-        mom_.build(sdfFn, rho_ / dt_, beta);  // ±1 probes (also fills the extended sdfC/fluid)
+        mom_.build(sdfFn, rho_ / dt_, beta,
+                   kappaSamples());  // ±1 probes (also fills the extended sdfC/fluid)
       // FaceGeom probes: the full face enumeration + the SOU upstream-of-upwind ±2 reach.
       // Host-parallel since the F1 resolution (miss registration is mutex-guarded and the miss
       // SET is order-canonical — see LeafHalo::resolve); pure discovery, results discarded.
@@ -2313,7 +2317,8 @@ class AmrFlow {
                    rounds, (long long)dhalo_.numGhosts());
     installGhostMeta();
     if (ghostSampled_)
-      mom_.build(sdfFn, rho_ / dt_, beta);  // once, every coord it probes already resolved
+      mom_.build(sdfFn, rho_ / dt_, beta,
+                 kappaSamples());  // once, every coord it probes already resolved
     dhalo_.finalize();
     nExt_ = dhalo_.extendedSize();
     dhex_.init(dhalo_);

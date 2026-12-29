@@ -11,6 +11,7 @@
 // device agreement + the analytic solution (the GPU differs from host only in FP last bits).
 //
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <Kokkos_Core.hpp>
 #include <stdexcept>
@@ -1130,6 +1131,29 @@ void test_staircase_mg() {
                    1e-4 * mag);  // same converged step regardless of coarse-operator strategy
 }
 
+// setSolid samples the geometry a fixed number of times per leaf. The 64 samples of the volume
+// fraction are taken only for the staircase velocity-MG, their one reader.
+void test_sdf_samples() {
+  BO t = uniformFine(4);
+  auto samplesPerLeaf = [&](bool staircase) {
+    std::atomic<long> calls{0};
+    AmrFlow<21> f;
+    f.init(t, 1.0 / 16.0);
+    f.setVelocityMGStaircase(staircase);
+    f.setSolid([&](const Vec<3>& p) {
+      ++calls;
+      const double dx = p[0] - 0.5, dy = p[1] - 0.5, dz = p[2] - 0.5;
+      return std::sqrt(dx * dx + dy * dy + dz * dz) - 0.25;
+    });
+    return static_cast<double>(calls) / static_cast<double>(t.numLeaves());
+  };
+  const double galerkin = samplesPerLeaf(false), staircase = samplesPerLeaf(true);
+  std::printf("[flow] SDF samples per leaf: %.1f (staircase velocity-MG %.1f)\n", galerkin,
+              staircase);
+  PECLET_AMR_CHECK(galerkin <= 25.0);
+  PECLET_AMR_CHECK(staircase == galerkin + 64.0);
+}
+
 // Multicolour Gauss–Seidel smoother (P5): for both coarse-operator strategies, the GS-smoothed MG
 // must converge to the same steady velocity as the Jacobi-smoothed MG — GS only changes the
 // smoothing rate, not the fixed point.
@@ -1313,6 +1337,7 @@ int main(int argc, char** argv) {
   Kokkos::initialize(argc, argv);
   test_poiseuille();
   test_staircase_mg();
+  test_sdf_samples();
   test_momentum_gs();
   test_momentum_mgsolver();
   test_sphere();

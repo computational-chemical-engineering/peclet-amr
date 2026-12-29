@@ -128,6 +128,7 @@ class AmrCutCell {
   bool isCut(Index i) const { return cut_[static_cast<std::size_t>(i)] != 0; }
   /// Periodic face neighbour of leaf i in direction k (0=+x,1=-x,2=+y,3=-y,4=+z,5=-z).
   Index neighborOf(Index i, int k) const { return nb_[static_cast<std::size_t>(i) * 6 + k]; }
+  /// Fluid volume fraction of leaf i; 0 everywhere after a build with `nsub` = 0.
   double kappa(Index i) const { return kappa_[static_cast<std::size_t>(i)]; }
   double rhsScale(Index i) const { return rscale_[static_cast<std::size_t>(i)]; }
 
@@ -163,7 +164,8 @@ class AmrCutCell {
 
   /// Build the cut-cell stencils from an SDF callable sdfFn(worldPoint) (>0 fluid,
   /// <0 solid). Operator A = idiag*I - beta*Laplacian (grid units, dx=1). `nsub`
-  /// is the per-axis subsampling for the volume fraction κ.
+  /// is the per-axis subsampling for the volume fraction κ; 0 skips κ (and its nsub³ samples per
+  /// leaf).
   template <class SdfFn>
   void build(SdfFn&& sdfFn, double idiag, double beta, int nsub = 4) {
     build(std::forward<SdfFn>(sdfFn), idiag, detail::filledVec<3>(beta), nsub);
@@ -215,7 +217,8 @@ class AmrCutCell {
       double sc = sdfFn(c);
       sdfC_[static_cast<std::size_t>(i)] = sc;
       fluid_[static_cast<std::size_t>(i)] = sc > 0.0;
-      kappa_[static_cast<std::size_t>(i)] = volumeFraction(i, sdfFn, nsub);
+      if (nsub > 0)
+        kappa_[static_cast<std::size_t>(i)] = volumeFraction(i, sdfFn, nsub);
       for (int k = 0; k < 6; ++k)
         nb_[static_cast<std::size_t>(i) * 6 + k] = neighbor(i, k);
     });
