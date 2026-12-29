@@ -47,11 +47,11 @@ void initBox(DO& t, int n) {
 }
 
 template <class SdfFn>
-void setUp(AmrFlow<kBits>& f, DO& t, SdfFn&& solid) {
+void setUp(AmrFlow<kBits>& f, DO& t, double dt, SdfFn&& solid) {
   f.initMpi(t);
   f.setDensity(1.0);
   f.setViscosity(0.05);
-  f.setDt(0.02);
+  f.setDt(dt);
   f.setMomentumMG(false);
   f.setGhostProjection(false);
   f.setBodyForce(1.0, 0.5, 0.0);
@@ -96,14 +96,14 @@ void run() {
   initBox(box, 16);
   {
     AmrFlow<kBits> f;
-    setUp(f, box, [](const Vec<3>& x) { return std::fabs(fromMiddle(x) - 0.23) - 0.1; });
+    setUp(f, box, 0.02, [](const Vec<3>& x) { return std::fabs(fromMiddle(x) - 0.23) - 0.1; });
     std::string message;
     const int step = stepOfThrow(f, 10, 60, message);
     checkThrow("two parts", step, message, 1, {"residual", "DistributedOctree", "single Octree"});
   }
   {
     AmrFlow<kBits> f;
-    setUp(f, box, [](const Vec<3>& x) { return 0.13 - fromMiddle(x); });
+    setUp(f, box, 0.02, [](const Vec<3>& x) { return 0.13 - fromMiddle(x); });
     std::string message;
     PECLET_AMR_CHECK_EQ(stepOfThrow(f, 3, 60, message), 0);
     if (g_rank == 0) {
@@ -123,11 +123,12 @@ void run() {
   initBox(small, 8);
   AmrFlow<kBits> f;
   f.setMomentumTol(1e-14);
-  setUp(f, small, [](const Vec<3>& x) { return 0.3 - std::fabs(x[1] - 0.53); });
+  setUp(f, small, 0.2, [](const Vec<3>& x) { return 0.3 - std::fabs(x[1] - 0.53); });
   std::string message;
-  const int early = stepOfThrow(f, 1000, 60, message);
+  const int half = 1000;  // steps; steady after about 100
+  const int early = stepOfThrow(f, half, 60, message);
   const std::vector<double> before = f.velocity(0);
-  const int late = early > 0 ? early : stepOfThrow(f, 1000, 60, message);
+  const int late = early > 0 ? early : stepOfThrow(f, half, 60, message);
   const std::vector<double> after = f.velocity(0);
   double du = 0.0, umax = 0.0;
   for (std::size_t i = 0; i < before.size(); ++i) {
@@ -139,8 +140,8 @@ void run() {
   if (g_rank == 0)
     std::printf(
         "[divergence] steady: threw at step %d (0 = never) %s; max u %.3e, change over the "
-        "last 1000 steps %.1e\n",
-        late, message.c_str(), umax, du);
+        "last %d steps %.1e\n",
+        late, message.c_str(), umax, half, du);
   PECLET_AMR_CHECK_EQ(late, 0);
   PECLET_AMR_CHECK(umax > 0.0 && du <= 1e-10 * umax);
 }
