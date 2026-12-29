@@ -131,6 +131,12 @@ class BlockOctree {
   static constexpr unsigned bits() { return Bits; }
   const IVec<Dim>& brick() const { return brick_; }
   const IVec<Dim>& globalOrigin() const { return globalOrigin_; }
+  /// Axes across whose two faces balance2to1() and isBalanced() see the leaf on the other side.
+  /// For a block that is a whole periodic domain; the default is none, and a block of a
+  /// DistributedOctree keeps it, since there the wrap belongs to the cross-block round. Point
+  /// location and faceNeighbor() do not wrap in any case.
+  void setPeriodic(std::array<bool, Dim> periodic) { periodic_ = periodic; }
+  const std::array<bool, Dim>& periodic() const { return periodic_; }
   Code code(Index i) const { return codes_[static_cast<std::size_t>(i)]; }
   unsigned level(Index i) const { return levels_[static_cast<std::size_t>(i)]; }
   const std::vector<Code>& codes() const { return codes_; }
@@ -169,6 +175,17 @@ class BlockOctree {
         return -1;  // one past lower face
     }
     return find(probe.code());
+  }
+
+  /// As faceNeighbor(), but across a face of the block on a periodic axis (setPeriodic) it returns
+  /// the leaf at the opposite face.
+  Index wrappedFaceNeighbor(Index i, int axis, int dir) const {
+    const Index nb = faceNeighbor(i, axis, dir);
+    if (nb >= 0 || !periodic_[axis])
+      return nb;
+    std::array<Coord, Dim> p = bounds(i)[0];
+    p[axis] = dir >= 0 ? Coord(0) : Coord((static_cast<Coord>(brick_[axis]) << lmax_) - 1);
+    return find(p);
   }
 
   // ---- refinement / coarsening ------------------------------------------
@@ -289,10 +306,10 @@ class BlockOctree {
   }
 
   /// Enforce 2:1 (graded) balance within this block: no two face-adjacent leaves
-  /// differ by more than one level. Iterates to a fixpoint; returns the total
-  /// number of refinements performed. Detection is from the *fine* side — a leaf
-  /// at level Lf probes one cell across each face; that point always lands inside
-  /// a coarser neighbour, so any neighbour with level >= Lf+2 is found and split.
+  /// differ by more than one level, faces on a periodic axis (setPeriodic) included. Iterates to a
+  /// fixpoint; returns the total number of refinements performed. Detection is from the *fine* side
+  /// — a leaf at level Lf probes one cell across each face; that point always lands inside a
+  /// coarser neighbour, so any neighbour with level >= Lf+2 is found and split.
   Index balance2to1() {
     Index total = 0;
     for (;;) {
@@ -301,7 +318,7 @@ class BlockOctree {
         const unsigned Lf = levels_[k];
         for (int axis = 0; axis < Dim; ++axis) {
           for (int dir = -1; dir <= 1; dir += 2) {
-            Index nb = faceNeighbor(static_cast<Index>(k), axis, dir);
+            Index nb = wrappedFaceNeighbor(static_cast<Index>(k), axis, dir);
             if (nb >= 0 && levels_[static_cast<std::size_t>(nb)] >= Lf + 2)
               toRefine.push_back(codes_[static_cast<std::size_t>(nb)]);
           }
@@ -319,13 +336,13 @@ class BlockOctree {
   }
 
   /// True iff the leaves form a valid 2:1-balanced partition: every face
-  /// neighbour differs by at most one level. (Test/debug helper.)
+  /// neighbour, across periodic faces too, differs by at most one level. (Test/debug helper.)
   bool isBalanced() const {
     for (std::size_t k = 0; k < codes_.size(); ++k) {
       const unsigned Lf = levels_[k];
       for (int axis = 0; axis < Dim; ++axis)
         for (int dir = -1; dir <= 1; dir += 2) {
-          Index nb = faceNeighbor(static_cast<Index>(k), axis, dir);
+          Index nb = wrappedFaceNeighbor(static_cast<Index>(k), axis, dir);
           if (nb >= 0) {
             unsigned Ln = levels_[static_cast<std::size_t>(nb)];
             unsigned hi = Lf > Ln ? Lf : Ln, lo = Lf > Ln ? Ln : Lf;
@@ -355,6 +372,7 @@ class BlockOctree {
 
   IVec<Dim> brick_{};
   IVec<Dim> globalOrigin_{};
+  std::array<bool, Dim> periodic_{};
   unsigned lmax_ = 0;
   std::vector<Code> codes_;           // leaf origin codes, ascending (Z-order)
   std::vector<std::uint8_t> levels_;  // parallel to codes_

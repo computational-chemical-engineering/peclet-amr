@@ -2,12 +2,13 @@
 // serial reference (the whole domain as one block), at np = 1,2,4:
 //   (1) after per-block SDF refinement + cross-block balance(), the global leaf
 //       set (code, level) is identical to the serially refined+balanced octree —
-//       i.e. distributed 2:1 balance == serial 2:1 balance;
+//       i.e. distributed 2:1 balance == serial 2:1 balance, periodic faces included;
 //   (2) faceNeighborGather returns, for every leaf/face, the same neighbour value
 //       a serial faceNeighbor lookup would — i.e. the owner-based ghost exchange
 //       is correct (local + cross-rank).
 //
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -34,6 +35,7 @@ struct Problem {
   unsigned lmax = 3;  // 32^3 fine domain
   unsigned target = 1;
   peclet::core::geom::Sphere sph{{16.0, 16.0, 16.0}, 8.0};
+  std::array<bool, 3> periodic{false, false, false};
 };
 
 BO serialReference(const Problem& pr) {
@@ -41,17 +43,16 @@ BO serialReference(const Problem& pr) {
   AmrGeometry<3> geo;  // origin 0, h0 1
   auto sdf = [&](const Vec<3>& p) { return pr.sph.eval(p); };
   refineToSdf(t, geo, sdf, pr.target, /*band=*/1.0, /*balance=*/false);
+  t.setPeriodic(pr.periodic);
   t.balance2to1();
   return t;
 }
 
-void run(MPI_Comm comm) {
-  const Problem pr;
-
+void run(const Problem& pr, MPI_Comm comm) {
   // ---- distributed: decompose, refine each block by the global SDF, balance ----
   DistributedOctree<3, kBits> dist;
   AmrGeometry<3> gGeo;  // global origin 0, h0 1
-  dist.init(pr.rootSize, pr.lmax, gGeo, {false, false, false}, comm);
+  dist.init(pr.rootSize, pr.lmax, gGeo, pr.periodic, comm);
   {
     auto lGeo = dist.localGeometry();
     auto sdf = [&](const Vec<3>& p) { return pr.sph.eval(p); };
@@ -130,7 +131,7 @@ void run(MPI_Comm comm) {
     for (int axis = 0; axis < 3; ++axis)
       for (int dir = -1; dir <= 1; dir += 2) {
         int slot = static_cast<int>(i) * 6 + 2 * axis + (dir > 0 ? 0 : 1);
-        Index jn = ref.faceNeighbor(js, axis, dir);
+        Index jn = ref.wrappedFaceNeighbor(js, axis, dir);
         double expect =
             (jn < 0) ? DistributedOctree<3, kBits>::kNoNeighbor : static_cast<double>(ref.code(jn));
         if (gathered[static_cast<std::size_t>(slot)] != expect)
@@ -144,7 +145,15 @@ void run(MPI_Comm comm) {
 
 int main(int argc, char** argv) {
   MPI_Init(&argc, &argv);
-  run(MPI_COMM_WORLD);
+  run(Problem{}, MPI_COMM_WORLD);
+  // A sphere just inside the lower x face: across that face the box is coarse until it is balanced.
+  Problem wrap;
+  wrap.target = 0;
+  wrap.sph = {{9.0, 16.0, 16.0}, 8.0};
+  for (const auto& periodic : {std::array<bool, 3>{true, true, true}, {true, false, false}}) {
+    wrap.periodic = periodic;
+    run(wrap, MPI_COMM_WORLD);
+  }
   int rank = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   int fails = peclet::amr::test::g_failures;

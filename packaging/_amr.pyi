@@ -42,18 +42,20 @@ class Octree:
     Serial single-block adaptive octree with a world placement (origin + finest spacing per axis). Leaves are addressed in Z-order slot order; every per-leaf array is indexed by that slot. Lengths (origin, spacing, extent, centres, sizes, sphere centres and radii) are in the caller's consistent length units; amr assumes no unit system.
     """
 
-    def __init__(self, cells: Sequence[int], *, lmax: int = 0, origin: Sequence[float] = [0.0, 0.0, 0.0], spacing: float | Sequence[float] | None = None, extent: Sequence[float] | None = None) -> None:
+    def __init__(self, cells: Sequence[int], *, lmax: int = 0, origin: Sequence[float] = [0.0, 0.0, 0.0], spacing: float | Sequence[float] | None = None, extent: Sequence[float] | None = None, periodic: Sequence[bool] = [True, True, True]) -> None:
         """
         Build a uniform octree resolving `cells` FINEST cells per axis, refinable `lmax` levels (the root brick is cells/2**lmax root cells, which must divide exactly; lmax=0 is a uniform grid). `origin` is the block's lower corner. Every argument after `cells` is keyword-only.
 
         State the domain PHYSICALLY with `extent` = the box side lengths: the cell size is then extent/cells PER AXIS and the caller never writes a spacing. Alternatively give `spacing` (one number for cubic cells, or (dx, dy, dz)); default 1. Passing both raises.
 
         The cells are BOXES (core/docs/amr_anisotropic.md): any positive extent is accepted, the octree refines by 2 on every axis, and every level inherits the root aspect ratio. Read the three numbers back from `.spacing`.
+
+        `periodic`, per axis, says whether cells at the two opposite faces of the box are neighbours when the octree is 2:1 balanced; it changes nothing else.
         """
 
     def is_balanced(self) -> bool:
         """
-        True iff every face-adjacent leaf pair differs by at most one level (2:1).
+        True iff every face-adjacent leaf pair, across periodic faces too, differs by at most one level (2:1).
         """
 
     def find(self, x: Sequence[float]) -> int:

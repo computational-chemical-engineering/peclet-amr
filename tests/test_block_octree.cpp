@@ -4,12 +4,15 @@
 //  - the leaf set matches morton_octree::Octree (the test-local std::map reference
 //    oracle in tests/oracle/morton_octree.hpp, formerly morton/octree)
 //    after the same sequence of refinements,
-//  - balance2to1 produces a 2:1-graded mesh and is idempotent,
+//  - balance2to1 produces a 2:1-graded mesh and is idempotent; on a periodic axis the mesh does
+//    not depend on where the box is cut,
 //  - faceNeighbor agrees with point-location across faces.
 //
 // pass (the octree header defines nothing).
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "morton/morton.hpp"
 #include "oracle/morton_octree.hpp"
@@ -166,6 +169,51 @@ void test_balance() {
   PECLET_AMR_CHECK(t.isBalanced());
 }
 
+/// Leaf origins and levels with the x coordinate moved by `dx` fine units around the periodic box.
+std::vector<std::array<Coord, 4>> leavesMovedX(const BO& t, Coord dx) {
+  const Coord n = static_cast<Coord>(t.brick()[0]) << t.lmax();
+  std::vector<std::array<Coord, 4>> v;
+  for (Index i = 0; i < t.numLeaves(); ++i) {
+    const auto lo = t.bounds(i)[0];
+    v.push_back({static_cast<Coord>((lo[0] + dx) % n), lo[1], lo[2], Coord(t.level(i))});
+  }
+  std::sort(v.begin(), v.end());
+  return v;
+}
+
+/// Refine a corner of a root cell to level 0 at the lower x face of the box, or half a box further.
+BO refinedAt(Coord x, std::array<bool, 3> periodic) {
+  BO t(IVec<3>{4, 4, 4}, 3);  // 32^3 fine units, root cells of 8
+  t.setPeriodic(periodic);
+  for (int k = 0; k < 3; ++k)
+    refineLeafAt(t, {x, 13, 13});
+  t.balance2to1();
+  return t;
+}
+
+/// Balance across a periodic face: the mesh does not depend on where the box is cut.
+void test_balance_periodic() {
+  const Coord half = 16;
+  const std::array<bool, 3> all{true, true, true}, none{false, false, false};
+  const BO cut = refinedAt(0, all), inner = refinedAt(half, all);
+  PECLET_AMR_CHECK(cut.isBalanced());
+  PECLET_AMR_CHECK(leavesMovedX(cut, half) == leavesMovedX(inner, 0));
+
+  // Not periodic in x: the other side of the box stays coarse, and only a periodic x sees that.
+  for (const auto& mask : {none, std::array<bool, 3>{false, true, true}}) {
+    BO t = refinedAt(0, mask);
+    PECLET_AMR_CHECK(t.isBalanced());
+    PECLET_AMR_CHECK_EQ((long long)t.level(t.find({31, 13, 13})), 3LL);
+    t.setPeriodic(all);
+    PECLET_AMR_CHECK(!t.isBalanced());
+    PECLET_AMR_CHECK(t.balance2to1() > 0);
+    PECLET_AMR_CHECK(leavesMovedX(t, half) == leavesMovedX(inner, 0));
+  }
+
+  // Away from the faces the mask changes nothing.
+  PECLET_AMR_CHECK(leavesMovedX(inner, 0) == leavesMovedX(refinedAt(half, none), 0));
+}
+
 void test_face_neighbor() {
   const IVec<3> brick{2, 2, 2};
   const unsigned lmax = 2;
@@ -194,6 +242,7 @@ int main() {
   test_uniform_and_locate();
   test_refine_matches_oracle();
   test_balance();
+  test_balance_periodic();
   test_face_neighbor();
   PECLET_AMR_RETURN_TEST_RESULT();
 }

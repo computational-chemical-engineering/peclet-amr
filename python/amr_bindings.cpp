@@ -247,8 +247,9 @@ inline std::array<double, 3> resolveSpacing(const std::optional<SpacingArg>& spa
 class Octree : public Releasable {
  public:
   Octree(std::array<long, 3> root, unsigned lmax, std::array<double, 3> origin,
-         std::array<double, 3> spacing) {
+         std::array<double, 3> spacing, std::array<bool, 3> periodic) {
     t_.init(IVec<3>{root[0], root[1], root[2]}, lmax);
+    t_.setPeriodic(periodic);
     geo_.origin = {origin[0], origin[1], origin[2]};
     geo_.h0 = {spacing[0], spacing[1], spacing[2]};
   }
@@ -1071,14 +1072,17 @@ NB_MODULE(_amr, m) {
       .def(
           "__init__",
           [](Octree* self, std::array<long, 3> cells, unsigned lmax, std::array<double, 3> origin,
-             std::optional<SpacingArg> spacing, std::optional<std::array<double, 3>> extent) {
+             std::optional<SpacingArg> spacing, std::optional<std::array<double, 3>> extent,
+             std::array<bool, 3> periodic) {
             chk::octree(cells, lmax, origin, spacing, extent);
             const auto root = rootCellsOf(cells, lmax, "Octree");
-            new (self) Octree(root, lmax, origin, resolveSpacing(spacing, extent, cells, "Octree"));
+            new (self) Octree(root, lmax, origin, resolveSpacing(spacing, extent, cells, "Octree"),
+                              periodic);
           },
           nb::arg("cells"), nb::kw_only(), nb::arg("lmax") = 0u,
           nb::arg("origin") = std::array<double, 3>{0, 0, 0}, nb::arg("spacing") = nb::none(),
           nb::arg("extent") = nb::none(),
+          nb::arg("periodic") = std::array<bool, 3>{true, true, true},
           "Build a uniform octree resolving `cells` FINEST cells per axis, refinable `lmax` levels "
           "(the root brick is cells/2**lmax root cells, which must divide exactly; lmax=0 is a "
           "uniform grid). `origin` is the block's lower corner. Every argument after `cells` is "
@@ -1089,9 +1093,12 @@ NB_MODULE(_amr, m) {
           "raises.\n\n"
           "The cells are BOXES (core/docs/amr_anisotropic.md): any positive extent is accepted, "
           "the octree refines by 2 on every axis, and every level inherits the root aspect "
-          "ratio. Read the three numbers back from `.spacing`.")
+          "ratio. Read the three numbers back from `.spacing`.\n\n"
+          "`periodic`, per axis, says whether cells at the two opposite faces of the box are "
+          "neighbours when the octree is 2:1 balanced; it changes nothing else.")
       .def("is_balanced", &Octree::is_balanced,
-           "True iff every face-adjacent leaf pair differs by at most one level (2:1).")
+           "True iff every face-adjacent leaf pair, across periodic faces too, differs by at most "
+           "one level (2:1).")
       .def("find", &chk::find<Octree>, nb::arg("x"),
            "Index of the leaf containing world point x=(x,y,z), or -1 if outside the block.")
       .def("refine_to_sdf_graded", &chk::refineToSdfGraded<Octree>, nb::arg("sdf"),
