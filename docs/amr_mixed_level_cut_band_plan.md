@@ -700,6 +700,9 @@ two row gates plus this record.
 
 #### P3c — the sphere bed: policy validated end-to-end, headline capped by the local GPU (2026-08-28)
 
+**NOT REPRODUCED since (2026-12-30): on this depth-7 graded mesh 0.2.0 and main blow up within 20 steps (main stops
+with an error since `760278b`); the uniform arm is still steady. The graded numbers below are those of August.**
+
 `tests/study/amr_bed_graded.py` on the M1 census bed (`../../core/tests/data/rcp_pack_seed3_unit.txt`, 180
 monodisperse spheres, φ = 0.63), Stokes along x, Darcy k = μ⟨u_x⟩/f, gap floor at the
 P3a-calibrated n = 4, `set_ghost_sampled(True)`, cf-quadratic. Logs
