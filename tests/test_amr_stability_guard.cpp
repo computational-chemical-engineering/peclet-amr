@@ -60,6 +60,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <Kokkos_Core.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -149,9 +150,18 @@ void initFlow(Flow& f, const BO& t, const Config& cfg, double dt) {
       f.setDomainBc(3, DomainBcType::Inflow, Vec<3>{1e-2, 0.0, 0.0});  // the lid, +y
     f.setWallPressure(cfg.rule);
   }
-  if (cfg.solid)
-    f.setSolid(sphereOf(cfg));
-  else
+  if (cfg.solid) {
+    // AUTO where the ghost projection can be used; it refuses where the cut band is too close to a
+    // closed face, and the aperture projection is then gated here.
+    try {
+      f.setSolid(sphereOf(cfg));
+    } catch (const std::runtime_error&) {
+      if (cfg.faces == Faces::periodic)
+        throw;
+      f.setGhostProjection(false);
+      f.setSolid(sphereOf(cfg));
+    }
+  } else
     f.setSolid([](const Vec<3>&) { return 1e3; });
 }
 

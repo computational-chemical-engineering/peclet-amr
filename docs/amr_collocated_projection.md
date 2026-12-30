@@ -461,6 +461,8 @@ reversed the 08-19 retirement *calculus* without touching its cost measurement:
   read by the gauge-exact gradient — Prop. 2 of the note), selected by march protocol, plus a
   rotational-update instability whose wall-blend stopgap has a resolution-dependent margin
   (unstable at R≥16, dt≥600 on flow's beds). AmrFlow's aperture path inherits both wholesale.
+- (30 Dec 2026: not in every bed. A periodic bed of 60 touching spheres, 16 cells across, grows slowly with the ghost
+  scheme at dt 0.002 and 0.01; the cause is not known.)
 - The ghost (fluid-only) scheme is measured family-free, unconditionally stable (dt 60…1e20,
   no stabilizer), protocol-independent (C2), clean-ladder convergent on two beds with its own
   small ~+0.2 % bias, Z&H −0.018 % at N=128.

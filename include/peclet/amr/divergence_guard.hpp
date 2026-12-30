@@ -1,9 +1,10 @@
 // What AmrFlow::step judges to throw instead of returning a diverged state: the residual of the
-// pressure solve and the norm of the velocity (docs/amr_domain_bc.md §4.5). Every decision is taken
-// on reduced values, so all ranks throw together.
+// pressure solve and the norm of the velocity (docs/amr_domain_bc.md §4.5, §4.6). Every decision is
+// taken on reduced values, so all ranks throw together.
 #ifndef PECLET_AMR_DIVERGENCE_GUARD_HPP
 #define PECLET_AMR_DIVERGENCE_GUARD_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include "peclet/amr/fv_op.hpp"
 #include "peclet/amr/momentum.hpp"
 #include "peclet/amr/pcg.hpp"
+#include "peclet/core/common/types.hpp"
 #include "peclet/core/common/view.hpp"
 
 namespace peclet::amr {
@@ -79,6 +81,12 @@ inline double velocityNorm(const std::array<View<double>, 3>& velocity, View<con
 [[noreturn]] inline void throwDiverged(const std::string& what, bool distributedOctree,
                                        bool ghostProjection) {
   std::string cause = "Check dt, the solver tolerances and the iteration limits";
+  if (!ghostProjection)
+    cause =
+        "Likely cause: the aperture projection, which can diverge where solids touch or leave a "
+        "gap narrower than about two cells (docs/amr_domain_bc.md §4.6). Refine the gaps, or keep "
+        "the "
+        "solid clear of the domain faces and use set_ghost_projection(True)";
   if (distributedOctree) {
     cause =
         "Likely cause: the solid cuts the fluid into several parts, and on a DistributedOctree "
@@ -90,6 +98,52 @@ inline double velocityNorm(const std::array<View<double>, 3>& velocity, View<con
   throw std::runtime_error("amr::AmrFlow::step: " + what + ". " + cause +
                            ". The fields are not usable; start again from set_solid");
 }
+
+/// The largest velocity norm the flow can have. Viscosity and the projection only take energy away,
+/// so in a closed or periodic box ||u|| <= ||u at the start|| + sum of dt |f|/rho sqrt(V); a moving
+/// wall or an inflow adds a norm of the order of U sqrt(V). A run that leaves this bound by a wide
+/// margin has diverged, also when every pressure solve converged. It says nothing about a wrong
+/// velocity below the bound.
+struct VelocityBound {
+  /// Room for what the bound leaves out: the contraction of an inflow (area ratios up to 1e4) and
+  /// the approximate projection. A diverging run grows exponentially and passes any margin.
+  static constexpr double kMargin = 100.0;
+
+  double start = -1.0;     ///< norm at the start; negative: not known
+  double gained = 0.0;     ///< sum of dt |f|/rho over the steps since then
+  double faceSpeed = 0.0;  ///< largest prescribed speed of a domain face since then
+  double rootVolume = 0.0;
+
+  void forget() { start = -1.0; }
+  /// Take `velocity` as the start, unless there is one already.
+  void begin(const std::array<View<double>, 3>& velocity, View<const double> invVol, Index n,
+             const SumReduce& reduce) {
+    if (start >= 0.0)
+      return;
+    double v = 0.0;
+    Kokkos::parallel_reduce(
+        "amr::velocity_bound_volume", n,
+        KOKKOS_LAMBDA(const Index i, double& acc) { acc += 1.0 / invVol(i); }, v);
+    *this = {velocityNorm(velocity, invVol, n, reduce), 0.0, 0.0,
+             std::sqrt(reduce ? reduce(v) : v)};
+  }
+  /// Add a step with the body force `force` and the largest speed `speed` of a domain face.
+  void add(double dtOverRho, const Vec<3>& force, double speed) {
+    gained += dtOverRho * std::hypot(force[0], force[1], force[2]);
+    faceSpeed = std::max(faceSpeed, speed);
+  }
+  bool exceeded(double norm) const {
+    return norm > kMargin * (start + (gained + faceSpeed) * rootVolume);
+  }
+  /// What is wrong with the velocity `norm`; null if nothing.
+  const char* fault(double norm) const {
+    if (!std::isfinite(norm))
+      return "the velocity is not finite";
+    if (exceeded(norm))
+      return "the velocity is far larger than the forces and the domain faces can make it";
+    return nullptr;
+  }
+};
 
 }  // namespace peclet::amr
 

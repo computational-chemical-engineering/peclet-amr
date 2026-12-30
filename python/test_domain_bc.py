@@ -97,6 +97,8 @@ def _spheres(walls, centers, periodic, steps=3):
         f.set_domain_bc("-y", "wall")
         f.set_domain_bc("+y", "wall")
     f.set_body_force(1.0, 0.0, 0.0)
+    if walls:
+        f.set_ghost_projection(False)  # the spheres reach the closed faces
     f.set_solid_spheres(np.array(centers), np.array([0.2]), periodic=periodic)
     for _ in range(steps):
         f.step(200, 200)

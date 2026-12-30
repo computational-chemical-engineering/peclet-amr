@@ -4,8 +4,11 @@
 #ifndef PECLET_AMR_DOMAIN_GHOSTS_HPP
 #define PECLET_AMR_DOMAIN_GHOSTS_HPP
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -77,6 +80,24 @@ inline std::string domainFaceName(int face) {
                            "'; keep the solid clear of it or use set_ghost_projection(False)");
 }
 
+/// AUTO cannot use the ghost projection because of `why`. In a periodic box it takes the aperture
+/// projection (`how`) with a notice. With closed faces it refuses: that scheme can diverge, or
+/// settle on a wrong velocity, where solids touch or leave a narrow gap (docs/amr_domain_bc.md
+/// §4.6), so it must be selected by name.
+inline void takeApertureScheme(const char* how, const std::string& why, bool closedFaces) {
+  if (closedFaces)
+    throw std::runtime_error(
+        "amr projection scheme: the ghost projection cannot be used (" + why +
+        "), and the aperture projection is not chosen automatically with closed domain faces: it "
+        "can diverge or give a wrong velocity where solids touch or leave gaps narrower than about "
+        "two cells. Keep the solid more than two cells clear of the domain faces, or select it by "
+        "name, set_ghost_projection(False), and check the result under refinement");
+  std::fprintf(stderr,
+               "peclet::core AmrFlow: AUTO scheme %s the aperture projection (%s). Select "
+               "explicitly with setGhostProjection to silence this notice.\n",
+               how, why.c_str());
+}
+
 /// Reflect a world point that lies outside the box on a closed axis back into it.
 struct DomainReflect {
   std::array<bool, 3> closed{};
@@ -105,6 +126,14 @@ struct DomainConditions {
       if (t != DomainBcType::Periodic)
         return false;
     return true;
+  }
+  /// The largest prescribed speed of a face.
+  double maxSpeed() const {
+    double m = 0.0;
+    for (std::size_t f = 0; f < 6; ++f)
+      if (type[f] == DomainBcType::Inflow)
+        m = std::max(m, std::hypot(velocity[f][0], velocity[f][1], velocity[f][2]));
+    return m;
   }
   /// The faces of the pressure operator: zero flux at every closed face.
   DomainFaces pressureFaces() const {

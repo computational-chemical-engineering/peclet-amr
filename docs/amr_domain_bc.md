@@ -231,7 +231,7 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
     0.02 and 0.35 with the plate sealed. The divergence of cells with a solid center is dropped, so each side has a net source.
     Sealed, the mean of each part removes it; joined, the solve drives it through the pore. With the plate sides on cell faces there
     are no such cells and the same pore gives 0.02 at the first step. A periodic box on main does the same (349 at the first step).
-    The ghost projection (AUTO) gives 0.35. The solve converges, so the check in `step` does not see it. Not repaired here.
+    The ghost projection (AUTO) gives 0.35. The solve converges, so the check of the solve in `step` does not see it. Not repaired; since 30 Dec 2026 `step` also bounds the velocity (§4.6).
   - The ghost projection solves one part only, see §4.6.
 - **Bottom solver**: flow allows the automatic agglomerated bottom only for the singular operator, since its divergence floor
   rose from 8e-8 to 2e-5 on a 128×32×32 inflow/outflow channel, "suspected float round-off" [R]. amr's operators are FP64 and
@@ -240,8 +240,7 @@ another level, use copy for that cell. Extrapolating `φ` too is rejected: it br
 ### 4.6 Ghost projection
 
 Allowed if no overlay row of a cut cell reaches a domain ghost within ±2 cells. `buildGhostOverlay` reports such a row as a
-band violation; the existing handling follows: AUTO falls back to the aperture projection with a notice, an explicit
-request throws. On a sphere at finite Re the two projections differ by 0.24 % [R]. The mixed-level sampled band refuses any
+band violation; an explicit request throws, and since 30 Dec 2026 AUTO throws too (below). On a sphere at finite Re the two projections differ by 0.24 % [R]. The mixed-level sampled band refuses any
 chain or cloud that touches a domain face. `findPocketCells` must skip neighbors `j ≥ n`.
 
 **Two or more parts.** The ghost projection solves the pressure of the largest component of the BINARY graph (a face joins two cells if
@@ -249,8 +248,7 @@ both centers are fluid) and pins the others (`findPocketCells`). Between closed 
 flows without a pressure. Therefore, with a closed face, the size of the pinned components decides:
 
 - One of them has more than 64 cells (`PocketCells::kMaxBetweenClosedFaces`, about 4 × 4 × 4 cells, a region the grid resolves): AUTO
-  takes the aperture projection with a notice, also when the sampled band was asked for. An explicit request throws and names
-  `set_ghost_projection(False)`.
+  and an explicit request throw, and name `set_ghost_projection(False)`.
 - All have 64 cells or fewer: they are pinned, and the ghost projection is used. This holds also for two real parts of the fluid of
   which the smaller one is that small, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
   drives a slow creep in it. Take the aperture projection where such a cavity matters.
@@ -261,7 +259,7 @@ whatever its size, as before.
 
 Measured with such a plate (half thickness 0.3 h, centered in a layer of cells, walls on y):
 
-| Case | Ghost projection (AUTO before the size rule) | Aperture projection (AUTO now) |
+| Case | Ghost projection (AUTO before the size rule) | Aperture projection (AUTO until 30 Dec 2026, now by name) |
 |---|---|---|
 | 24×24×4, cylinder in the smaller channel, advection, 150 steps: mean u of that channel | 4.75e-2 | 6.289e-2 |
 | the same channel alone | 6.56e-2 | 6.288e-2 |
@@ -269,6 +267,19 @@ Measured with such a plate (half thickness 0.3 h, centered in a layer of cells, 
 
 The smaller channel lost 28 % of its velocity. The former rule, which counted the parts of the aperture geometry, was also too strict:
 in one of six packings of 100 spheres (48³) a single trapped cell of 59611 made an explicit request throw.
+
+**AUTO does not choose the aperture projection with closed faces (30 Dec 2026).** Until then it did, with a notice, and this note called that
+safe. It is not: where solids touch or leave narrow gaps the aperture projection can diverge, or give a wrong velocity without an error.
+Beds of 60 touching spheres with walls on y, 12, 16 and 24 cells across, 3 beds each, dt 0.01, 600 steps: 8 of 9 runs grow, one of them with
+a steady mean velocity while max u goes from 0.058 to 0.197. Two faults are known: the flux from a fluid cell into a solid-centered one is
+counted on one side only, and the ghost gradient reads a neighbor through a closed face. Until they are repaired:
+- With any closed face, `setSolid` throws under AUTO where the ghost projection cannot be used. This refuses valid cases too: every solid
+  within two cells of a closed face, e.g. one sphere near a wall or a solid that touches it, and two regions of more than 64 cells each.
+  `set_ghost_projection(False)` still runs them; check the result under refinement.
+- In a periodic box AUTO still takes the aperture projection with a notice when the finest band is too thin.
+- `step` throws when the norm of the velocity exceeds 100 times ‖u at the start‖ + (Σ dt |f|/ρ + U) √V, U the largest speed prescribed
+  at a domain face so far (`VelocityBound`). The former check saw only the pressure solve of one step and non-finite values; in these runs every
+  pressure solve converges, so it did not act even at max u 1e143. A wrong velocity below the bound is not detected.
 
 ### 4.7 Preconditioners and distributed stages
 
@@ -382,7 +393,7 @@ the uniform meshes; the patched one takes hours and is run by hand.
 `ν dt/h²` from 0.1 to 1e4. All 120 perturbation runs decay: after 100 steps at most 0.097 of the initial pressure norm and 0.047 of
 the initial velocity, and the mean factor per step over steps 50-100 is at most 0.990. The steady states for `ν dt/h²` = 1, 100,
 1e4 differ by at most 3.4e-12 of `max |u|` (limit 1e-8). A walled box under a uniform force alone is at rest, so the wall cases are
-driven by the lid. With a sphere close to the walls AUTO takes the aperture projection (§4.6).
+driven by the lid. With a sphere close to the walls AUTO throws (§4.6).
 
 **Cavity with a refined lid corner** (`tests/study_amr_domain_cavity.cpp`, Re = 100, `linear`): 32 cells with the corner
 x, y > 3/4 one level finer against uniform 64. In the corner the difference in (u, v)/U is 3.1e-3 (L2), 6.1e-3 (max), against

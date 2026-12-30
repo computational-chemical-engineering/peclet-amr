@@ -139,7 +139,7 @@ result:
 
 | scheme | non-adjoint rows | (A) at large dt |
 |---|---|---|
-| ghost projection (2,2), beds | closure rows | converges — unconditionally stable dt 60…1e20, C2 to 2e-6 (flow + `amr_zh_c2.py`) |
+| ghost projection (2,2), beds | closure rows | converges — stable in these beds at dt 60…1e20, C2 to 2e-6 (flow + `amr_zh_c2.py`); one bed of touching spheres grows (30 Dec 2026) |
 | aperture + gauge-exact gradient, beds R ≥ 12 | cut rows | **diverges** at large dt (flow Layer 1: `Re λ(S) < 0` modes); no scalar under-relaxation can fix `Re λ < 0` (`|1 − wλ| > 1 ∀ w > 0`); the wall-banded blend is a resolution-dependent stopgap |
 | graded C/F rows, cf = 1 | C/F rows (`⅜` vs `½` fine-side weight — §4.3) | converges on every graded mesh marched at dt = 60…1e20 (throat ladder, Z&H graded) — measured, not proven |
 

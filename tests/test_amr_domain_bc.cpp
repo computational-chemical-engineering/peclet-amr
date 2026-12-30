@@ -326,9 +326,8 @@ void test_cut_at_wall() {
     configure(f, t, 1.0 / N, 0.2, 0.2);
     f.setAdvection(true);
     f.setBodyForce(1.0, 0.0, 0.0);
-    if (immersed) {
-      f.setGhostProjection(false);
-    } else {  // AUTO: the cut band reaches the wall, so the aperture projection is taken here too
+    f.setGhostProjection(false);  // the cut band reaches the wall
+    if (!immersed) {
       f.setDomainBc(kYlo, kWall);
       f.setDomainBc(kYhi, kWall);
       f.setWallPressure(names[k]);
@@ -510,10 +509,10 @@ void test_refusals() {
   PECLET_AMR_CHECK(type && flux && after > 2.0 * before);
 }
 
-/// With a plate along a channel AUTO is the aperture projection, and both halves flow. The same
-/// solid leaves AUTO on the ghost projection where the fluid is one part: in a box periodic across
-/// the plate, and with walls when the plate has a gap.
-/// The force has a part across the plate, which only the pressure of each half can balance.
+/// With a plate along a channel AUTO refuses, and both halves flow with the aperture projection.
+/// The same solid leaves AUTO on the ghost projection where the fluid is one part: in a box
+/// periodic across the plate, and with walls when the plate has a gap. The force has a part across
+/// the plate, which only the pressure of each half can balance.
 void test_auto_projection() {
   const BO t(IVec<3>{16, 16, 8}, 0);
   const Sdf plate = [](const Vec<3>& x) { return std::fabs(x[1] - 0.5) - 0.13; };
@@ -531,8 +530,13 @@ void test_auto_projection() {
     march(f, 5);
     return fieldsOf(f);
   };
-  const Fields both = flow(-1, true, plate);
-  const bool aperture = sameBits(both, flow(0, true, plate));
+  bool refused = false;
+  try {
+    flow(-1, true, plate);
+  } catch (const std::runtime_error& e) {
+    refused = std::string(e.what()).find("not chosen automatically") != std::string::npos;
+  }
+  const Fields both = flow(0, true, plate);
   double upper = 0.0;
   for (Index i = 0; i < t.numLeaves(); ++i)
     if (t.bounds(i)[0][1] >= 8)
@@ -541,16 +545,17 @@ void test_auto_projection() {
   const bool periodic = sameBits(flow(-1, false, plate), flow(1, false, plate));
   const bool open = sameBits(flow(-1, true, gap), flow(1, true, gap));
   std::printf(
-      "[domain_bc] AUTO projection: two parts = aperture %d (max u %.3e, upper half %.3e); one "
+      "[domain_bc] AUTO projection: two parts refused %d (max u %.3e, upper half %.3e); one "
       "part = ghost, periodic %d, plate with a gap %d\n",
-      aperture, umax, upper, periodic, open);
-  PECLET_AMR_CHECK(aperture && periodic && open);
+      refused, umax, upper, periodic, open);
+  PECLET_AMR_CHECK(refused && periodic && open);
   PECLET_AMR_CHECK(std::fabs(upper - umax) <= 1e-9 * umax);
 }
 
 /// A plate thinner than a cell, centred in a layer of cells: those cells join the two channels in
 /// the aperture geometry but not in the ghost projection, which would leave the smaller channel
-/// (the one with a cylinder) without a pressure. AUTO gives that channel the flow it has alone.
+/// (the one with a cylinder) without a pressure. The aperture projection gives that channel the
+/// flow it has alone; AUTO and the explicit ghost projection refuse.
 void test_thin_plate() {
   const int N = 24;
   const double h = 1.0 / N, yPlate = 13.5 * h;
@@ -584,21 +589,24 @@ void test_thin_plate() {
       }
     return sum / cells;
   };
-  const double withBoth = upperMean(-1, both), alone = upperMean(0, upper);
-  bool refused = false;
-  try {
+  const double withBoth = upperMean(0, both), alone = upperMean(0, upper);
+  int refused = 0;
+  for (const bool automatic : {false, true}) {
     AmrFlow<21> f;
-    f.setGhostProjection(true);
-    setUp(f, both);
-  } catch (const std::runtime_error& e) {
-    refused = std::string(e.what()).find("set_ghost_projection(False)") != std::string::npos;
+    if (!automatic)
+      f.setGhostProjection(true);
+    try {
+      setUp(f, both);
+    } catch (const std::runtime_error& e) {
+      refused += std::string(e.what()).find("set_ghost_projection(False)") != std::string::npos;
+    }
   }
   std::printf(
       "[domain_bc] thin plate: mean u of the upper channel %.4e, alone %.4e (%+.2e); "
-      "explicit ghost projection refused %d\n",
+      "ghost projection and AUTO refused %d of 2\n",
       withBoth, alone, withBoth / alone - 1.0, refused);
   PECLET_AMR_CHECK(std::fabs(withBoth / alone - 1.0) <= 1e-3);
-  PECLET_AMR_CHECK(refused);
+  PECLET_AMR_CHECK(refused == 2);
 }
 
 /// Sealed pockets in a box with walls. One trapped cell inside a sphere: the explicit ghost
@@ -658,8 +666,8 @@ void test_pocket_limit() {
   std::array<bool, 2> isGhost{};
   for (const int nz : {4, 5}) {
     Fields atAuto, atGhost;
-    fluidCells(-1, boxShell(nz), atAuto);
     try {
+      fluidCells(-1, boxShell(nz), atAuto);  // refuses 80 cells, as the explicit request does
       fluidCells(1, boxShell(nz), atGhost);
       isGhost[static_cast<std::size_t>(nz - 4)] = sameBits(atAuto, atGhost);
     } catch (const std::runtime_error&) {

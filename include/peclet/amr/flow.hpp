@@ -911,10 +911,11 @@ class AmrFlow {
           "boundary — widen the refineToSdf band margin");
     ghostProj_ = false;
     gpPockets_ = {};
-    noteApertureScheme("fell back to", face >= 0
-                                           ? "a cut cell is within two cells of domain face '" +
-                                                 domainFaceName(face) + "'"
-                                           : "the finest band is too thin for the ghost overlay");
+    takeApertureScheme(
+        "fell back to",
+        face >= 0 ? "a cut cell is within two cells of domain face '" + domainFaceName(face) + "'"
+                  : "the finest band is too thin for the ghost overlay",
+        domain_.active());
   }
   /// A pocket too large to pin: an explicit request throws, AUTO takes the aperture projection.
   void rejectGhostPockets(const PocketCells& pocket) {
@@ -928,15 +929,8 @@ class AmrFlow {
       throw std::runtime_error("amr ghost projection: " + what +
                                "; use set_ghost_projection(False), which solves every part");
     ghostProj_ = ghostSampled_ = false;
-    noteApertureScheme("took", what);
+    takeApertureScheme("took", what, domain_.active());
   }
-  static void noteApertureScheme(const char* how, const std::string& why) {
-    std::fprintf(stderr,
-                 "peclet::core AmrFlow: AUTO scheme %s the aperture projection (%s). Select "
-                 "explicitly with setGhostProjection to silence this notice.\n",
-                 how, why.c_str());
-  }
-
   /// Pressure openness, the pressure multigrid (single-rank or distributed), its bottom and
   /// nullspace.
   template <class SdfFn>
@@ -1259,6 +1253,7 @@ class AmrFlow {
       gx_[c] = View<double>("df_g", static_cast<std::size_t>(n));
       Kokkos::deep_copy(u_[c], 0.0);
     }
+    velocityBound_.forget();
     p_ = View<double>("df_p", static_cast<std::size_t>(nExt_));
     phi_ = View<double>("df_phi", static_cast<std::size_t>(nExt_));
     div_ = View<double>("df_div", static_cast<std::size_t>(dist_ ? nExt_ : n));
@@ -1428,6 +1423,7 @@ class AmrFlow {
     requireOperator("step");
     requireCurrentOperator();
     domain_.refresh();
+    velocityBound_.begin(u_, geom_.invVol, n_, allred_);
     const double idiag = rho_ / dt_;
     lastMomIters_ = 0;
     lastOuterIters_ = 1;
@@ -1492,8 +1488,9 @@ class AmrFlow {
       }
     }
     project(presIters);  // single pressure projection per step (flow structure)
-    if (!std::isfinite(velocityNorm(u_, geom_.invVol, n_, allred_)))
-      throwDiverged("the velocity is not finite", dist_ != nullptr, ghostProj_);
+    velocityBound_.add(dt_ / rho_, f_, domain_.conditions().maxSpeed());
+    if (const char* fault = velocityBound_.fault(velocityNorm(u_, geom_.invVol, n_, allred_)))
+      throwDiverged(fault, dist_ != nullptr, ghostProj_);
     spEndStep();
   }
 
@@ -1943,6 +1940,7 @@ class AmrFlow {
     for (Index i = 0; i < n_; ++i)
       m(i) = h[static_cast<std::size_t>(i)];
     Kokkos::deep_copy(u_[c], m);
+    velocityBound_.forget();
   }
   /// Copy a velocity component back to host (single D2H, no host loop — S2a). Local rows only
   /// (the distributed ghost tail is an implementation detail).
@@ -2830,6 +2828,7 @@ class AmrFlow {
   Index n_ = 0;
   bool ready_ = false;     // an operator exists (setSolid ran; cleared by beginAdapt)
   SolveResidual presRes_;  // of the last pressure solve
+  VelocityBound velocityBound_;
   int lastMomIters_ = 0, lastPresIters_ = 0, lastOuterIters_ = 1;
   // M0 step profiler (PECLET_AMR_PROFILE_STEP): all inert unless stepProf_.
   bool stepProf_ = amrEnvFlag("PECLET_AMR_PROFILE_STEP");

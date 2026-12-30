@@ -1271,21 +1271,26 @@ NB_MODULE(_amr, m) {
            "Enable/disable momentum advection (high-order scheme SOU by default; implicit FOU + "
            "deferred correction). ON by default since 2026-10-24; False => Stokes (no inertia), "
            "which a creeping-flow script must now ask for.")
-      .def("set_ghost_projection", &chk::setGhostProjection<Flow>, nb::arg("on"),
-           nb::arg("matrix_order") = 2, nb::arg("rhs_order") = 2,
-           "DEFAULT since 2026-08-25 (AUTO: ghost, with an aperture fallback + stderr notice when "
-           "the finest band is too thin): the fluid-only constraint scheme — family-free, "
-           "unconditionally stable, protocol-independent (flow's attractor-campaign verdicts; == "
-           "flow's set_collocated_scheme('ghost')). FULL directional ghost-cell projection (the "
-           "AMR port): binary-openness pressure operator + wall-anchored closure overlay on the "
-           "finest-band rows, MG-preconditioned BiCGStab, ghost-closed divergence constraint; "
-           "implies set_ghost_gradient. (matrix_order, rhs_order) closure orders: (2, 2) default "
-           "and the only pair cleared for production — the (1, 2) mixed form is march-UNSTABLE "
-           "above ~2000 spheres (flow hardening Phase A), kept callable for parity records only. "
-           "Raises if the finest band is too thin (a closure would cross a 2:1 boundary), or if "
-           "the box has closed faces (set_domain_bc) and the solid cuts off a part of the fluid of "
-           "more than 64 cells, since this scheme solves the pressure of the largest part only: "
-           "AUTO takes the aperture projection there. Call before set_solid.")
+      .def(
+          "set_ghost_projection", &chk::setGhostProjection<Flow>, nb::arg("on"),
+          nb::arg("matrix_order") = 2, nb::arg("rhs_order") = 2,
+          "DEFAULT since 2026-08-25 (AUTO: ghost; where it cannot be used, set_solid raises if the "
+          "box has closed faces, and takes the aperture projection with a stderr notice in a "
+          "periodic box): the fluid-only constraint scheme — family-free, "
+          "protocol-independent (flow's attractor-campaign verdicts; == "
+          "flow's set_collocated_scheme('ghost')). FULL directional ghost-cell projection (the "
+          "AMR port): binary-openness pressure operator + wall-anchored closure overlay on the "
+          "finest-band rows, MG-preconditioned BiCGStab, ghost-closed divergence constraint; "
+          "implies set_ghost_gradient. (matrix_order, rhs_order) closure orders: (2, 2) default "
+          "and the only pair cleared for production — the (1, 2) mixed form is march-UNSTABLE "
+          "above ~2000 spheres (flow hardening Phase A), kept callable for parity records only. "
+          "Raises if the finest band is too thin (a closure would cross a 2:1 boundary), or if "
+          "the box has closed faces (set_domain_bc) and the solid cuts off a part of the fluid of "
+          "more than 64 cells, since this scheme solves the pressure of the largest part only. "
+          "on=False selects the aperture projection. WARNING: where solids touch or leave gaps "
+          "narrower than about two cells it can diverge, or give a wrong velocity without an "
+          "error (docs/amr_domain_bc.md §4.6); check such a result under refinement. Call before "
+          "set_solid.")
       .def("set_ghost_sampled", &chk::setGhostSampled<Flow>, nb::arg("on"), nb::arg("rho") = 2.2,
            nb::arg("max_samples") = 0L,
            "MIXED-LEVEL CUT BAND (docs/amr_mixed_level_cut_band_plan.md): allow cut cells at "
@@ -1415,13 +1420,15 @@ NB_MODULE(_amr, m) {
                    "The bottom extent, in cells per axis (a count, not a length), that "
                    "set_pressure_bottom_extent last stored (default 4) -- the one the next "
                    "set_solid builds the ladder with (docs/amr_mg_depth.md §6.8).")
-      .def("step", &chk::step<Flow>, nb::arg("mom_iters") = 100, nb::arg("pres_iters") = 60,
-           "Advance one collocated projection step of length dt on device. `mom_iters` caps the "
-           "momentum solve (BiCGStab, MG-preconditioned) and `pres_iters` the pressure solve "
-           "(MG-PCG, or BiCGStab under the ghost projection); each stops earlier at its "
-           "set_momentum_tolerance / set_pressure_tolerance. Raises, on every rank, when the "
-           "pressure "
-           "solve or the velocity has diverged. Collective on a distributed Flow.")
+      .def(
+          "step", &chk::step<Flow>, nb::arg("mom_iters") = 100, nb::arg("pres_iters") = 60,
+          "Advance one collocated projection step of length dt on device. `mom_iters` caps the "
+          "momentum solve (BiCGStab, MG-preconditioned) and `pres_iters` the pressure solve "
+          "(MG-PCG, or BiCGStab under the ghost projection); each stops earlier at its "
+          "set_momentum_tolerance / set_pressure_tolerance. Raises, on every rank, when the "
+          "pressure solve has diverged, or when the velocity is not finite or its norm exceeds 100 "
+          "times what the body force and the domain faces can give it. A wrong velocity below that "
+          "bound is not detected. Collective on a distributed Flow.")
       .def("velocity", &Flow::velocity, nb::arg("component"),
            "Per-leaf velocity component (0=x,1=y,2=z), (num_leaves,) float64, in velocity units "
            "(length/time).")
