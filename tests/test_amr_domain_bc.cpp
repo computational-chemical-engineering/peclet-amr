@@ -17,6 +17,7 @@
 //   ghost
 //                 projection
 //   six faces     uniform flow in and out through all six faces of a graded box is exact
+//   seam at wall  one coarse layer between a wall and refined cells: no flux through the wall
 //   balance       the message of an unbalanced box has the digits needed to balance it
 //   failed setSolid  step refuses after it, and the next setSolid starts afresh
 //
@@ -714,6 +715,49 @@ void test_uniform_through_all_faces() {
   }
 }
 
+/// One layer of coarse cells between each wall and the refined interior. The seam split of the
+/// quadratic C/F scheme acts on the face behind such a cell; here that face is the wall, whose flux
+/// is prescribed. And no term may read a cell behind the wall.
+void test_seam_beside_wall() {
+  BO t(IVec<3>{8, 8, 8}, 1);
+  t.refineIf([](BO::Code c, unsigned) {
+    const auto b = BO::M::from_code(c).decode();
+    return b[0] >= 2 && b[0] < 14 && b[1] >= 2 && b[1] < 14 && b[2] >= 2 && b[2] < 14;
+  });
+  t.balance2to1();
+  AmrFlow<21> f;
+  configure(f, t, 1.0 / 16, 0.05, 0.03);
+  for (int k = 0; k < 6; ++k)
+    f.setDomainBc(k, kWall);
+  f.setSolid(kAllFluid);
+  const Index n = t.numLeaves();
+  for (int d = 0; d < 3; ++d) {
+    std::vector<double> u(static_cast<std::size_t>(n));
+    for (Index i = 0; i < n; ++i) {
+      const auto b = t.bounds(i)[0];
+      u[static_cast<std::size_t>(i)] = std::sin(0.9 * b[0] + 1.7 * b[1] - 0.6 * b[2] + d);
+    }
+    f.setVelocity(d, u);
+  }
+  f.project(200);
+  const auto T = f.faceTopology();
+  const auto uf = f.faceField();
+  double wall = 0.0;
+  int faces = 0;
+  for (std::size_t k = 0; k < uf.size(); ++k)
+    if (T.nbr[k] >= n) {
+      wall = std::max(wall, std::fabs(uf[k]));
+      ++faces;
+    }
+  std::printf(
+      "[domain_bc] seam beside a wall, %lld leaves, %d wall faces: max |uf| there %.1e, "
+      "|div uf| %.1e\n",
+      static_cast<long long>(n), faces, wall, f.divNormFace());
+  PECLET_AMR_CHECK(faces == 6 * 64);
+  PECLET_AMR_CHECK(wall <= 1e-14);
+  PECLET_AMR_CHECK(f.divNormFace() <= 1e-9);
+}
+
 /// The fluxes in the message of an unbalanced box are complete: the outflow velocity computed from
 /// them balances. The solid covers part of the inlet, so the open areas differ.
 void test_balance_from_message() {
@@ -805,6 +849,7 @@ int main(int argc, char** argv) {
   test_thin_plate();
   test_pocket_limit();
   test_uniform_through_all_faces();
+  test_seam_beside_wall();
   test_balance_from_message();
   test_failed_set_solid();
   Kokkos::finalize();

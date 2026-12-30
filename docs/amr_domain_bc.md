@@ -97,6 +97,11 @@ order 1.95 and 1.89 (N = 32→64→128); the same patch away from walls gives 2.
 both cases (L2 0.66 against a wall, 1.49 away from it, at N = 128). That is the known seam defect of `D`
 (`docs/briefs/seam_momentum_verdict.md`), not a wall effect [M].
 
+**Seam terms of the quadratic scheme at a wall** (`amr_seam_tangential_split.md`, 30 Dec 2026). No sample of them lies behind a closed
+face, and the seam split is left out ON a closed face: its flux is prescribed. With the split there, one coarse layer between a wall and
+refined cells let a velocity of 0.10 through the wall (random field of size 1, after one projection). Gate: `test_seam_beside_wall` in `amr_domain_bc`.
+Rejected: a mirrored split. Consequence, not measured: such a layer keeps the part of the odd-even source that the split would carry to the wall face.
+
 **Seam upstream records** (`seam_recon.hpp`) that would read a domain ghost are withheld; the raw upstream value is used.
 
 **Builders.** Device assembly cannot resolve ghosts, so runs with a non-periodic axis use the host builders. In `flow.hpp`,

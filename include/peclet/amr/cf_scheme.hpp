@@ -106,8 +106,8 @@ struct CfSample {
 };
 
 /// The sample on the cube of level L with lower corner `lo`. None where the cube lies in a coarser
-/// leaf, where its cover is irregular, where a cell of it is not fluid, or behind a closed domain face,
-/// which has no cell (docs/amr_domain_bc.md §4.1).
+/// leaf, where its cover is irregular, where a cell of it is not fluid, or behind a closed domain
+/// face, which has no cell (docs/amr_domain_bc.md §4.1).
 ///
 /// The probes go through ap.probeSlot, NOT a hand-wrapped BlockOctree::find, which is what this did
 /// until 2026-09-21. probeSlot wraps in-block coordinates itself and hands out-of-block ones to the
@@ -530,7 +530,8 @@ inline void cfAppendFaceDelta(const AmrPoisson<3, Bits>& ap, const CfFaceSweep& 
                               const CfFace& f, FluidFn&& fluidOk, CfScheme scheme) {
   if (ap.levelOf(f.i) != ap.levelOf(f.j))
     cfAppendFaceValueDelta(ap, row, f, fluidOk, scheme);
-  if (scheme != CfScheme::quadratic)
+  // A closed domain face has no split: its flux is prescribed (docs/amr_domain_bc.md §4.1).
+  if (scheme != CfScheme::quadratic || ap.isDomainGhost(f.i) || ap.isDomainGhost(f.j))
     return;
   const CfFace up = (f.dir > 0) ? f : f.reversed();
   cfAppendSeamSplit(ap, sw, row, up, fluidOk);
