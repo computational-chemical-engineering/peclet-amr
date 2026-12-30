@@ -91,8 +91,8 @@ inline void probeCfTangential(const AmrPoisson<3, Bits>& ap, Index coarse, int a
 /// LeafHalo::resolveMisses, so the registry gains map entries, never slots.
 ///
 /// One traversal covers all four builders: buildCfLapDelta walks mom_.lap() and the other
-/// three walk the pressure operator, but both are AmrPoisson over the SAME octree with the same resolver and
-/// the same ghost list, their face enumerations visit the identical neighbour set, and
+/// three walk the pressure operator, but both are AmrPoisson over the SAME octree with the same
+/// resolver and the same ghost list, their face enumerations visit the identical neighbour set, and
 /// the probe pattern of the stencils depends only on the levels and the face axis.
 ///
 /// The seam split (cfAppendSeamSplit) reads around either cell of ANY face, two cells along the
@@ -100,9 +100,9 @@ inline void probeCfTangential(const AmrPoisson<3, Bits>& ap, Index coarse, int a
 /// neighbour is registered by the face sweep; while it is pending the fixpoint runs another
 /// round.
 ///
-/// Host-parallel, like the FaceGeom face sweep of AmrFlow::prepareDistributed: LeafHalo::resolve's miss registration is
-/// mutex-guarded and the miss SET is coord-keyed, so ghost-slot numbering stays canonical
-/// under any schedule (docs/amr_setup_parallel_plan.md, F1).
+/// Host-parallel, like the FaceGeom face sweep of AmrFlow::prepareDistributed: LeafHalo::resolve's
+/// miss registration is mutex-guarded and the miss SET is coord-keyed, so ghost-slot numbering
+/// stays canonical under any schedule (docs/amr_setup_parallel_plan.md, F1).
 template <unsigned Bits>
 inline void probeCfScheme(const AmrPoisson<3, Bits>& ap) {
   const Index n = ap.numLeaves();
