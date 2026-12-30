@@ -34,6 +34,7 @@
 #include "peclet/amr/adapt.hpp"         // transferField (conservative remap for finishAdapt)
 #include "peclet/amr/advect_recon.hpp"  // shared high-order face reconstruction (host+device)
 #include "peclet/amr/block_octree.hpp"
+#include "peclet/amr/cf_probe.hpp"
 #include "peclet/amr/cf_scheme.hpp"  // pluggable 2:1 C/F schemes (setCfScheme)
 #include "peclet/amr/common.hpp"
 #include "peclet/amr/cut_cell.hpp"
@@ -2297,8 +2298,8 @@ class AmrFlow {
         (void)buildGhostOverlay(*t_, pres_, mom_.sdfCRaw(), gpMatrixOrder_, gpRhsOrder_, &viol);
       }
       if (cfScheme_ != CfScheme::standard) {
-        probeCfScheme();   // the four buildCf*Delta builders' tangential reach
-        probeSeamLayer();  // the seam builder's far-side reach across a GHOST neighbour
+        probeCfScheme(pres_);  // the four buildCf*Delta builders' tangential reach
+        probeSeamLayer();      // the seam builder's far-side reach across a GHOST neighbour
       }
       const double rBuildMs =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rT0).count();
@@ -2325,117 +2326,6 @@ class AmrFlow {
     dhex_.init(dhalo_);
     allred_ = [this](double s) { return allSum(s); };
     momSolver_.setDistributed([this](View<double> v) { dhex_.exchange(v); }, allred_, nExt_);
-  }
-
-  /// Discovery arm for the C/F quadratic scheme (cf_scheme.hpp), run inside
-  /// prepareDistributed's miss-collect fixpoint so the REAL build in setSolid — after the
-  /// fixpoint, with every ghost resolved — finds every coordinate already in the registry.
-  ///
-  /// It is a LIGHT, GATE-FREE traversal, not the builders in a probe mode, for two reasons.
-  /// (a) The builders' row/fluid predicates come from mom_, and mom_ is mid-build during the
-  /// fixpoint (on the sampled path it is not built at all until after it) — a probe sequence
-  /// short-circuited by a gate that is not yet valid would leave a coordinate undiscovered, and
-  /// LeafHalo::resolve THROWS on an unknown coord after finalize(). Issuing the full set
-  /// unconditionally is a strict superset of what any gating can ask for. (b) It is far cheaper
-  /// than four CSR builds per round.
-  ///
-  /// The extra probes cost no ghosts: a child coordinate that lands inside a same-level or
-  /// coarser neighbour canonicalizes to that neighbour's own leaf anchor in
-  /// LeafHalo::resolveMisses, so the registry gains map entries, never slots.
-  ///
-  /// One traversal covers all four builders: buildCfLapDelta walks mom_.lap() and the other
-  /// three walk pres_, but both are AmrPoisson over the SAME octree with the same resolver and
-  /// the same ghost list, their face enumerations visit the identical neighbour set, and
-  /// the probe pattern of the stencils depends only on the levels and the face axis.
-  ///
-  /// The seam split (cfAppendSeamSplit) reads around either cell of ANY face, two cells along the
-  /// tangential axes, but only where that cell has a finer neighbour on its far side. That
-  /// neighbour is registered by the face sweep; while it is pending the fixpoint runs another
-  /// round.
-  ///
-  /// Host-parallel, like the FaceGeom face sweep above: LeafHalo::resolve's miss registration is
-  /// mutex-guarded and the miss SET is coord-keyed, so ghost-slot numbering stays canonical
-  /// under any schedule (docs/amr_setup_parallel_plan.md, F1).
-  void probeCfScheme() {
-    const Index n = t_->numLeaves();
-    hostParFor(n, [&](Index i) {
-      const unsigned Li = pres_.levelOf(i);
-      pres_.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double) {
-        const unsigned Lj = pres_.levelOf(j);
-        if (Lj >= Li)
-          probeSeamSplit(i, axis, dir);
-        if (Li >= Lj)
-          probeSeamSplit(j, axis, -dir);
-        if (Lj == Li)
-          return;
-        const Index coarse = (Lj > Li) ? j : i;
-        probeCfTangential(coarse, axis);
-        // The four diagonal samples of cfAppendCrossTerm.
-        const int t1 = (axis == 0) ? 1 : 0, t2 = (axis == 2) ? 1 : 2;
-        for (int s1 = -1; s1 <= 1; s1 += 2)
-          for (int s2 = -1; s2 <= 1; s2 += 2) {
-            std::array<long, 3> k{};
-            k[t1] = s1;
-            k[t2] = s2;
-            probeCube(coarse, k);
-          }
-      });
-    });
-  }
-
-  /// The coordinates of cfSampleCube for the cube that lies `k` widths of `cell` away from it.
-  void probeCube(Index cell, const std::array<long, 3>& k) {
-    const long s = 1L << pres_.levelOf(cell), half = s >> 1;
-    std::array<long, 3> lo = pres_.loOf(cell);
-    for (int d = 0; d < 3; ++d)
-      lo[d] += k[d] * s;
-    for (int oct = 0; oct < (half > 0 ? 8 : 1); ++oct) {
-      std::array<long, 3> q = lo;
-      for (int d = 0; d < 3; ++d)
-        if ((oct >> d) & 1)
-          q[d] += half;
-      (void)pres_.probeSlot(q);
-    }
-  }
-
-  /// Every coordinate cfAppendSeamSplit can probe for the directed face (cell, axis, dir).
-  void probeSeamSplit(Index cell, int axis, int dir) {
-    const Index behind = pres_.periodicNeighbor(cell, axis, -dir);
-    if (behind < 0 || pres_.levelOf(behind) >= pres_.levelOf(cell))
-      return;
-    for (int t = 0; t < 3; ++t)
-      for (long k : {-2L, -1L, 1L, 2L}) {
-        if (t == axis)
-          continue;
-        std::array<long, 3> off{};
-        off[t] = k;
-        probeCube(cell, off);
-      }
-  }
-
-  /// Every coordinate cfAppendStencil can probe from the coarse cell of one C/F face: the
-  /// tangential ± neighbours on the two tangential axes, plus the 2^Dim children covering each
-  /// coarse-size tangential region (the finer-neighbour branch).
-  void probeCfTangential(Index coarse, int axis) {
-    const unsigned Lc = pres_.levelOf(coarse);
-    const std::array<long, 3> bc = pres_.loOf(coarse);
-    const long sc = 1L << Lc, sh = sc >> 1;
-    for (int tt = 0; tt < 3; ++tt) {
-      if (tt == axis)
-        continue;
-      for (int dir = -1; dir <= 1; dir += 2) {
-        (void)pres_.periodicNeighbor(coarse, tt, dir);
-        std::array<long, 3> lo = bc;
-        lo[tt] += (dir > 0) ? sc : -sc;
-        for (int oct = 0; oct < (1 << 3); ++oct) {
-          std::array<long, 3> q = lo;
-          for (int d = 0; d < 3; ++d)
-            if ((oct >> d) & 1)
-              q[d] += sh;
-          (void)pres_.probeSlot(q);
-        }
-      }
-    }
   }
 
   /// Discovery arm for the SEAM builder (seam_recon.hpp), run beside probeCfScheme() inside
@@ -2482,7 +2372,8 @@ class AmrFlow {
         }
         const Index uJ = pres_.periodicNeighbor(j, axis, dir);
         if (uJ >= 0 && pres_.levelOf(uJ) > Lj)
-          probeCfTangential(uJ, axis);  // a sample record with C == uJ, F == j (case 2)
+          // a sample record with C == uJ, F == j (case 2)
+          detail::probeCfTangential(pres_, uJ, axis);
       });
     });
   }

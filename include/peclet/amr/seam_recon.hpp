@@ -247,7 +247,7 @@ struct SeamReconBuilder {
 /// `fluidOk` the plain fluid predicate `cfAppendStencil` drops a tangential side on; `scheme`
 /// selects the tangential sample (CfScheme::quadratic — §5.1 Q-A: ONE tangential-sample operator
 /// suite-wide). Every probe it issues is registered by the distributed discovery fixpoint
-/// (`AmrFlow::probeCfScheme` + `AmrFlow::probeSeamLayer`), so a ghost cell resolves rather than
+/// (`probeCfScheme` + `AmrFlow::probeSeamLayer`), so a ghost cell resolves rather than
 /// throwing.
 ///
 /// LOCAL: no communication; each rank walks its own rows, reading ghost slots through `ap`'s

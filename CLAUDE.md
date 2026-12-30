@@ -197,7 +197,7 @@ Header-only under `include/peclet/amr/` (namespace `peclet::amr`; `common.hpp` c
   tests assert the built ladder against it, never against a literal level count.
   Cut-cell openness is `cut_cell.hpp` (host oracle assembly) with `assembly.hpp`,
   `momentum_assembly.hpp`, `facegeom_assembly.hpp` / `face_geom.hpp` the device builders;
-  `cf_scheme.hpp` the quadratic coarse/fine schemes; `scalar_transport.hpp` + `advect_recon.hpp`
+  `cf_scheme.hpp` the quadratic coarse/fine schemes (`cf_stencil.hpp` the value of one face, `cf_probe.hpp` its coordinates for the halo); `scalar_transport.hpp` + `advect_recon.hpp`
   transport.
   The immersed boundary has **two projection schemes**. The default (AUTO since 2026-08-25) is the
   **ghost projection** — `ghost_projection.hpp`, the fluid-only constraint scheme, selected
