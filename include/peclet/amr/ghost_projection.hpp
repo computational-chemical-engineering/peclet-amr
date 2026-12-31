@@ -50,12 +50,15 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 #include "peclet/amr/block_octree.hpp"
 #include "peclet/amr/common.hpp"
+#include "peclet/amr/leaf_sets.hpp"
 #include "peclet/amr/poisson.hpp"
+#include "peclet/core/common/host_parallel.hpp"
 #include "peclet/core/common/types.hpp"
 #include "peclet/core/scheme/ghost_closure.hpp"
 
@@ -266,46 +269,28 @@ template <unsigned Bits>
 inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoisson<3, Bits>& pres,
                                    const std::vector<double>& sdfC) {
   const Index n = t.numLeaves();
-  PocketCells pocket;
-  pocket.cell.assign(static_cast<std::size_t>(n), 0);
-  std::vector<int> comp(static_cast<std::size_t>(n), -1);
-  auto fluid = [&](Index i) { return sdfC[static_cast<std::size_t>(i)] > 0.0; };
-  int nc = 0;
-  std::vector<Index> stack, compSize;
-  for (Index s = 0; s < n; ++s) {
-    if (!fluid(s) || comp[static_cast<std::size_t>(s)] >= 0)
-      continue;
-    const int id = nc++;
-    compSize.push_back(0);
-    stack.assign(1, s);
-    comp[static_cast<std::size_t>(s)] = id;
-    while (!stack.empty()) {
-      const Index i = stack.back();
-      stack.pop_back();
-      ++compSize[static_cast<std::size_t>(id)];
-      pres.forEachFaceNeighbor(i, [&](Index j, Real, int, double alpha) {
-        if (alpha > 0.5 && j < n && fluid(j) && comp[static_cast<std::size_t>(j)] < 0) {
-          comp[static_cast<std::size_t>(j)] = id;
-          stack.push_back(j);
-        }
-      });
-    }
-  }
-  pocket.components = nc;
-  if (nc <= 1)
-    return pocket;
-  int mainId = 0;
-  for (int c = 1; c < nc; ++c)
-    if (compSize[static_cast<std::size_t>(c)] > compSize[static_cast<std::size_t>(mainId)])
-      mainId = c;
-  for (int c = 0; c < nc; ++c)
-    if (c != mainId)
-      pocket.largest = std::max(pocket.largest, compSize[static_cast<std::size_t>(c)]);
+  const auto at = [](Index i) { return static_cast<std::size_t>(i); };
+  const LeafRanks<Bits> ranks;
+  std::vector<Index> key(at(n), -1);
+  hostParFor(n, [&](Index i) {
+    if (sdfC[at(i)] > 0.0)
+      key[at(i)] = ranks.leafOrder(t, pres.loOf(i));
+  });
+  LeafSets sets(std::move(key));
   for (Index i = 0; i < n; ++i)
-    if (fluid(i) && comp[static_cast<std::size_t>(i)] != mainId) {
-      pocket.cell[static_cast<std::size_t>(i)] = 1;
-      ++pocket.count;
-    }
+    if (sdfC[at(i)] > 0.0)
+      pres.forEachFaceNeighbor(i, [&](Index j, Real, int, double alpha) {
+        if (alpha > 0.5 && !pres.isDomainGhost(j))
+          sets.join(i, j);
+      });
+  const MainSets main = sets.mainSets(ranks, std::numeric_limits<Index>::max());
+  PocketCells pocket;
+  pocket.components = static_cast<int>(main.sets);
+  pocket.count = main.leavesOther();
+  pocket.largest = main.largestOther;
+  pocket.cell.assign(at(n), 0);
+  for (Index i = 0; i < n; ++i)
+    pocket.cell[at(i)] = sdfC[at(i)] > 0.0 && main.part[at(i)] < 0;
   return pocket;
 }
 

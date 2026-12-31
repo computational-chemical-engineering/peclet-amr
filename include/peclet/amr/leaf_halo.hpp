@@ -90,6 +90,9 @@ class LeafHalo {
   Index numGhosts() const { return static_cast<Index>(ghostCoords_.size()); }
   Index extendedSize() const { return nLocal_ + numGhosts(); }
   MPI_Comm comm() const { return d_->comm(); }
+  /// This rank's block and the domain, in finest cells.
+  const std::array<long, Dim>& fineOrigin() const { return fineOrigin_; }
+  const std::array<long, Dim>& globalFine() const { return globalFine_; }
 
   /// Wrap an unbounded global fine probe into the domain (in place); false = the probe exits a
   /// non-periodic axis (no neighbour there).
@@ -262,10 +265,11 @@ class LeafHalo {
   const typename DO::GatherHaloTopology& topology() const { return topo_; }
 
   /// Host exchange: refresh x[nLocal, nLocal+nGhost) from the owners (x sized extendedSize()).
-  /// Values are unmodified copies of the owner's doubles (bit-exact by construction).
-  void exchangeHost(std::vector<double>& x, int tag = 45) const {
+  /// Values are unmodified copies of the owner's (bit-exact by construction).
+  template <class T>
+  void exchangeHost(std::vector<T>& x, int tag = 45) const {
     const auto& t = topo_;
-    std::vector<double> sendBuf(t.sendLeaf.size()), recvBuf(t.recvSlot.size());
+    std::vector<T> sendBuf(t.sendLeaf.size()), recvBuf(t.recvSlot.size());
     for (std::size_t k = 0; k < t.sendLeaf.size(); ++k)
       sendBuf[k] = x[static_cast<std::size_t>(t.sendLeaf[k])];
     std::vector<MPI_Request> reqs;
@@ -273,14 +277,14 @@ class LeafHalo {
     std::size_t off = 0;
     for (std::size_t k = 0; k < t.recvRanks.size(); ++k) {
       reqs.emplace_back();
-      MPI_Irecv(recvBuf.data() + off, t.recvCounts[k] * static_cast<int>(sizeof(double)), MPI_BYTE,
+      MPI_Irecv(recvBuf.data() + off, t.recvCounts[k] * static_cast<int>(sizeof(T)), MPI_BYTE,
                 t.recvRanks[k], tag, d_->comm(), &reqs.back());
       off += static_cast<std::size_t>(t.recvCounts[k]);
     }
     off = 0;
     for (std::size_t k = 0; k < t.sendRanks.size(); ++k) {
       reqs.emplace_back();
-      MPI_Isend(sendBuf.data() + off, t.sendCounts[k] * static_cast<int>(sizeof(double)), MPI_BYTE,
+      MPI_Isend(sendBuf.data() + off, t.sendCounts[k] * static_cast<int>(sizeof(T)), MPI_BYTE,
                 t.sendRanks[k], tag, d_->comm(), &reqs.back());
       off += static_cast<std::size_t>(t.sendCounts[k]);
     }
