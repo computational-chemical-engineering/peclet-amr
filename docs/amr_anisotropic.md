@@ -25,7 +25,7 @@ weights up to round-off — and identical bits at equal spacings. The one octree
 multigrid: the hierarchy coarsens all axes together, so an aspect ratio persists on every level
 and the point smoother fails — **measured, the standalone V-cycle DIVERGES beyond aspect ~1**, so
 on a box mesh it is a preconditioner and not a solver (§4). The operators themselves are exact
-there (A2 = 1e-15 on the cut-cell Poiseuille, A4 = -0.76 % on Zick & Homsy); it is the V-cycle's
+there (A2 = 1e-15 on the cut-cell Poiseuille, A4 = -1.62 % on Zick & Homsy at 8 x 16 x 8 cells; -0.76 % before the correction of 31 Dec 2026, see the end); it is the V-cycle's
 smoother/transfer pair that is the limit, and the remedies are named and unscheduled. Python: `Octree(..., extent=(Lx, Ly, Lz))` accepts any positive extent; the cubic assert
 moves to the scalar `spacing_from_extent` helper, which keeps its contract.
 
@@ -283,3 +283,12 @@ the triple; lmax = 2 divides each spacing by 4.
 
 **31 Dec 2026, found late: three places still took the x width on every axis** (the gradient of the cut cells: `flow.hpp`, `flow_oracle.hpp`, `buildSampledGradCsr`; the wall probes of `buildMomSeamDelta`). One sphere, one cell width W times the others, the problem rotated: mean velocity -.4 / +.4 % at W = 1.5,
 -.8 / +1.1 % at 2, blow-up at 3 with the long axis y or z. The gates above missed it because they had walls and pressure gradients on one axis at a time. Gate now: `python/test_stretched_cells.py` (three axes, W = 1 to 3; uniform, refined, wall at two levels). Cubic cells: same bytes.
+Drag of the same sphere array (Zick & Homsy, solid share .125, K = 4.292; cubic box, one cell width half the others; force along x), error in %, before / after:
+
+| cells | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|
+| N x N x N (unchanged) | -4.31 | -.78 | -.59 | -.30 | -.18 |
+| finer across the force, N x 2N x N | -2.04 / -2.64 | -.46 / -.79 | -.51 / -.72 | -.22 / -.34 | -.14 / -.19 |
+| finer along the force, 2N x N x N | -2.02 / -.09 | -1.10 / +.09 | -.94 / -.18 | -.50 / -.11 | -.28 / -.05 |
+
+Finer cells along the force made the result worse than the cubic grid before; now both directions are at least about as good as the cubic grid. Across the force the old number was nearer by cancellation.
