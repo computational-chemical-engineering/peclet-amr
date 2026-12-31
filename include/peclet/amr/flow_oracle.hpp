@@ -153,8 +153,6 @@ class AmrFlow {
     // (fluid-only) projection; a band-margin violation throws. The aperture projection is taken
     // only by name, setGhostProjection(false).
     ghostProj_ = (ghostProjReq_ != 0);
-    if (!ghostProj_)
-      noteApertureByHand();
     ghostSampled_ = ghostProj_ && (ghostSampledReq_ == 1);
     if (ghostProj_ && !ghostSampled_) {
       bool viol = false;
@@ -168,8 +166,7 @@ class AmrFlow {
       }
     }
     if (ghostSampled_) {  // mixed-level cut band: sample-slot overlay, no band-margin throw
-      if (!acceptUnstable_)
-        requireOneCutLevel(cutCellLevels(*t_, pres_, [this](Index j) { return mom_.isFluid(j); }));
+      checkCutLevels();
       gpOvS_ = buildGhostOverlaySampled(*t_, pres_, sdfFn, gpMatrixOrder_, gpRhsOrder_, origin_);
       // Momentum ξ-row seam correction (plan §6.2): lagged deferred-correction CSR replacing
       // the position-inconsistent (and wrong-β) raw ξ rows by the row-local virtual stencil.
@@ -215,6 +212,7 @@ class AmrFlow {
         if (!rows.coupled[static_cast<std::size_t>(r)])
           maskC_[static_cast<std::size_t>(rows.cell[static_cast<std::size_t>(r)])] = 0.0;
     } else {
+      noteApertureByHand();
       gpPocket_.clear();
       pres_.buildOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
       presMG_.setOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
@@ -568,6 +566,11 @@ class AmrFlow {
   const std::vector<Index>& faceStart() const { return faceStart_; }
 
  private:
+  /// Cut cells of several levels need `acceptUnstable` (projection_limits.hpp).
+  void checkCutLevels() const {
+    if (!acceptUnstable_)
+      requireOneCutLevel(cutCellLevels(*t_, pres_, [this](Index j) { return mom_.isFluid(j); }));
+  }
   // ---- Koren TVD advection (faithful port of flow sadv::koren/tvd + cadv::advect) ----
   static double koren(double up_m1, double up, double down, double vel) {
     const double num = up - up_m1, den = down - up;

@@ -41,11 +41,10 @@ judgement call in the moment.
 - **Projection, MG transfers and V-cycle orchestration are deliberately NOT consolidated** onto a
   shared abstraction — that separation is intentional.
 - **`setSolid` refuses a projection scheme that can blow up; it never changes the scheme or warns instead**
-  (USER, 2026-12-31, Decision Desk card `amr-refuse-switch`, option A; `projection_limits.hpp`). (1) AUTO throws where the
-  layer of finest cells is too thin for the ghost projection; it does not take the aperture projection. (2) The mixed-level
-  cut band throws on cut cells of several levels unless `accept_unstable=True` is given. (3) The aperture projection is taken
-  by name only and says so on stderr. Reason: on dense sphere beds both schemes blow up (`docs/amr_domain_bc.md` §4.6).
-  Each refusal is lifted when the repair of that scheme has passed its gates, by a new recorded decision.
+  (USER, 2026-12-31, card `amr-refuse-switch`; `projection_limits.hpp`): AUTO where the layer of finest cells is too thin
+  for the ghost projection, and the mixed-level cut band on cut cells of several levels unless `accept_unstable=True`. The
+  aperture projection is taken by name only. On dense sphere beds both schemes blow up (`docs/amr_domain_bc.md` §4.6). Each
+  refusal is lifted when the repair of that scheme has passed its gates, by a new recorded decision.
 - **Collocated Navier–Stokes pressure and forces go INSIDE the implicit momentum predictor — never a
   face acceleration added after the viscous solve (the Basilisk `centered.h` "kick").** Added after
   the implicit solve, the projection removes the lagged pressure exactly, so the velocity update is
@@ -215,8 +214,8 @@ Header-only under `include/peclet/amr/` (namespace `peclet::amr`; `common.hpp` c
   `AmrFlow::setGhostSampled` / Python `Flow.set_ghost_sampled`): it drops the uniform-finest-band
   contract so cut cells may live at SEVERAL octree levels — closure chain entries that cross a 2:1
   boundary become degree-2 least-squares virtual samples, and identity weights at same level keep a
-  uniform band bit-identical to the classic path. With cut cells at several levels `setSolid` throws unless
-  `acceptUnstable` / `accept_unstable=True` is given (settled decisions above). Its mesh-generator side is
+  uniform band bit-identical to the classic path. With cut cells at several levels it needs
+  `accept_unstable=True` (settled decisions above). Its mesh-generator side is
   `refine.hpp::refineToSdfGraded` / `gapFloorTarget` (Python `Octree.refine_to_sdf_graded` /
   `refine_to_gap_floor`). **DISTRIBUTED since 2026-08-30** (rungs D0–D2): the least-squares clouds
   are a deterministic probe set resolved through `probeSlot` (never a search over the local leaf
