@@ -474,20 +474,25 @@ global_far = comm.allreduce(local_far, MPI.MAX)
 check(global_far <= 3.0 * gw, f"distributed finest leaves not localized (max |x-x0|={global_far})")
 
 # set_solid_spheres on a DistributedOctree wraps in the global box. Until 2026-12-31 Flow did not
-# know the box there and the spheres were lost: all cells were fluid, without a message.
-sorg, sext, srad = np.array([0.5, -1.0, 2.0]), np.array([1.0, 1.0, 1.0]), 0.3
-scen = sorg + np.array([[0.05, 0.5, 0.95]])  # reaches through two pairs of periodic faces
-ds = core_amr.DistributedOctree(cells=[16] * 3, lmax=0, origin=list(sorg), extent=list(sext))
-fs = core_amr.Flow(ds, density=1.0, viscosity=0.1, dt=0.01)
-fs.set_solid_spheres(scen, np.array([srad]))
-sdist = ds.centers() - scen
-sdist -= sext * np.round(sdist / sext)
-outside = np.sqrt((sdist ** 2).sum(axis=1)) > srad
-check(np.array_equal(np.asarray(fs.is_fluid()), outside),
-      f"set_solid_spheres on a DistributedOctree: {int(np.sum(fs.is_fluid()))} fluid cells, "
-      f"expected {int(outside.sum())}")
-nsolid = comm.allreduce(int((~outside).sum()), MPI.SUM)
-check(nsolid > 400, f"set_solid_spheres on a DistributedOctree: only {nsolid} solid cells expected")
+# know the box there and, with periodic=True, the spheres were lost: all cells were fluid, without
+# a message. The spheres: across the middle of the box (a rank boundary at np > 1), across one
+# periodic side, across two, and inside.
+sorg, sext = np.array([0.5, -1.0, 2.0]), np.array([1.0, 1.0, 1.0])
+scen = sorg + np.array([[0.5, 0.25, 0.25], [0.02, 0.7, 0.7], [0.97, 0.98, 0.3], [0.3, 0.5, 0.75]])
+srad = np.array([0.2, 0.19, 0.18, 0.17])
+for wrap in (True, False):
+    ds = core_amr.DistributedOctree(cells=[16] * 3, lmax=0, origin=list(sorg), extent=list(sext))
+    fs = core_amr.Flow(ds, density=1.0, viscosity=0.1, dt=0.01)
+    fs.set_solid_spheres(scen, srad, periodic=wrap)
+    sdist = ds.centers()[:, None, :] - scen[None]
+    if wrap:
+        sdist -= sext * np.round(sdist / sext)
+    inside = np.sqrt((sdist ** 2).sum(axis=2)) <= srad
+    check(np.array_equal(np.asarray(fs.is_fluid()), ~inside.any(axis=1)),
+          f"set_solid_spheres(periodic={wrap}) on a DistributedOctree: "
+          f"{int(np.sum(fs.is_fluid()))} fluid cells, expected {int((~inside.any(axis=1)).sum())}")
+    nsolid = np.array([comm.allreduce(int(k), MPI.SUM) for k in inside.sum(axis=0)])
+    check(bool((nsolid > 20).all()), f"every sphere holds cells: {nsolid}")
 
 # ----------------------------------------------------------------------------------------------
 total = comm.allreduce(fail, MPI.SUM)
