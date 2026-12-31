@@ -473,6 +473,22 @@ local_far = float(np.abs(cda[fmask, 0] - gx0).max()) if fmask.any() else -1.0
 global_far = comm.allreduce(local_far, MPI.MAX)
 check(global_far <= 3.0 * gw, f"distributed finest leaves not localized (max |x-x0|={global_far})")
 
+# set_solid_spheres on a DistributedOctree wraps in the global box. Until 2026-12-31 Flow did not
+# know the box there and the spheres were lost: all cells were fluid, without a message.
+sorg, sext, srad = np.array([0.5, -1.0, 2.0]), np.array([1.0, 1.0, 1.0]), 0.3
+scen = sorg + np.array([[0.05, 0.5, 0.95]])  # reaches through two pairs of periodic faces
+ds = core_amr.DistributedOctree(cells=[16] * 3, lmax=0, origin=list(sorg), extent=list(sext))
+fs = core_amr.Flow(ds, density=1.0, viscosity=0.1, dt=0.01)
+fs.set_solid_spheres(scen, np.array([srad]))
+sdist = ds.centers() - scen
+sdist -= sext * np.round(sdist / sext)
+outside = np.sqrt((sdist ** 2).sum(axis=1)) > srad
+check(np.array_equal(np.asarray(fs.is_fluid()), outside),
+      f"set_solid_spheres on a DistributedOctree: {int(np.sum(fs.is_fluid()))} fluid cells, "
+      f"expected {int(outside.sum())}")
+nsolid = comm.allreduce(int((~outside).sum()), MPI.SUM)
+check(nsolid > 400, f"set_solid_spheres on a DistributedOctree: only {nsolid} solid cells expected")
+
 # ----------------------------------------------------------------------------------------------
 total = comm.allreduce(fail, MPI.SUM)
 if rank == 0:

@@ -852,6 +852,8 @@ inline Flow::Flow(DistributedOctree& d, double rho, double mu, double dt)
   flow_.setDensity(rho);
   flow_.setViscosity(mu);
   flow_.setDt(dt);
+  extent_ = d.extent();  // the global box, as for an Octree: set_solid_spheres wraps in it
+  origin_ = d.origin();
 }
 
 // ---- the diagnostics tier of Flow ------------------------------------------------------------
