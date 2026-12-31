@@ -65,10 +65,12 @@ def build(n, a, b, W, y_c, tangential):
     return o
 
 
-def run(o, a, b, cf_scheme):
+def run(o, a, b, cf_scheme, W):
     f = amr.Flow(o, density=1.0, viscosity=MU, dt=DT)
     f.set_cf_scheme(cf_scheme)
     f.set_advection(False)
+    if W < 4 * o.spacing[0]:  # too thin a fine layer for the default scheme (n = 32): the aperture
+        f.set_ghost_projection(False)  # projection; it does nothing here, div u = 0 identically
     f.set_solid(lambda x, y, z: min(x - a, b - x))
     f.set_body_force(0.0, F, 0.0)
     for _ in range(STEPS):
@@ -98,7 +100,7 @@ def main():
         for tang, oname in ((False, "normal"), (True, "tangential")):
             o = build(n, a, b, W, y_c, tang)
             for cf, cfname in ((0, "standard"), (1, "quadratic")):
-                emax, l2, nl, coarse = run(o, a, b, cf)
+                emax, l2, nl, coarse = run(o, a, b, cf, W)
                 k = (tang, cf)
                 rm = prev[k][0] / emax if k in prev and emax > 0 else float("nan")
                 rl = prev[k][1] / l2 if k in prev and l2 > 0 else float("nan")

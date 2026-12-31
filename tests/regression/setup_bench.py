@@ -28,7 +28,7 @@ def main():
     t.refine_to_sdf_graded(sph, lambda x, y, z: 0 if x < 0.5 else 1, band=2.0)
     fl = amr.Flow(t, density=1.0, viscosity=0.05, dt=0.02)
     fl.set_advection(True)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     fl.set_body_force(1.0, 0.0, 0.0)
     import numpy as np
     centers, radii = np.array([[0.5, 0.5, 0.5]]), np.array([0.27])

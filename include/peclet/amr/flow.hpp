@@ -53,6 +53,7 @@
 #include "peclet/amr/multigrid.hpp"
 #include "peclet/amr/pcg.hpp"
 #include "peclet/amr/poisson.hpp"
+#include "peclet/amr/projection_limits.hpp"
 #include "peclet/amr/seam_recon.hpp"  // seam-reconstruction tables (docs/amr_cf_convective.md)
 #include "peclet/amr/velocity_mg.hpp"
 #include "peclet/core/common/host_parallel.hpp"
@@ -574,13 +575,17 @@ class AmrFlow {
   /// momentum ξ-row seam correction rides along). Implies the ghost projection (engages when the
   /// resolved scheme is ghost — the AUTO default or an explicit setGhostProjection(true)).
   /// Single-rank only (the distributed sample halo is a later rung). Call before setSolid.
+  /// With cut cells at several levels the velocity can blow up where solids touch or nearly touch:
+  /// setSolid throws there unless `acceptUnstable` is set (projection_limits.hpp).
   /// Mixed-level sampled cut band. `rho` is the least-squares cloud radius factor (rho = factor *
   /// max(h, H); default 2.2 = the shipped behaviour) and `maxSamples` the nearest-N candidate cap
   /// (0 = uncapped, the default) — the two cloud-economy knobs of the M2a study
   /// (docs/archive/amr_march_perf_and_distributed_plan.md); until 2026-09-10 they were the
   /// PECLET_CORE_GPS_RHO / _MAXN environment variables. Call before setSolid.
-  void setGhostSampled(bool on, double rho = 2.2, long maxSamples = 0) {
+  void setGhostSampled(bool on, double rho = 2.2, long maxSamples = 0,
+                       bool acceptUnstable = false) {
     ghostSampledReq_ = on ? 1 : 0;
+    acceptUnstable_ = acceptUnstable;
     gpsRho_ = rho;
     gpsMaxN_ = maxSamples;
   }
@@ -800,14 +805,16 @@ class AmrFlow {
     pres_.setOrigin(origin_);
     prof.phase("mom.init + pres.init");
     // Resolve the projection mode. DEFAULT SWITCH (2026-08-25, user decision): AUTO = the
-    // GHOST (fluid-only) projection — family-free/stable/unique (see the setter doc) — falling
-    // back to the aperture projection with a stderr notice when the finest band is too thin for
-    // the overlay (probed below; the July AUTO arm restored, now unconditional). Explicit
-    // setGhostProjection(true/false) pins the scheme (band violations then THROW as before).
+    // GHOST (fluid-only) projection — family-free/stable/unique (see the setter doc). Where it
+    // cannot be used (e.g. the finest band is too thin for the overlay, probed below) setSolid
+    // throws, as with an explicit setGhostProjection(true); the aperture projection is taken only
+    // by name, setGhostProjection(false), since it can blow up (projection_limits.hpp).
     // The overlay is built below (it needs only mom_'s sdf samples + pres_'s topology walk,
     // no openness).
     const bool wantGhost = (ghostProjReq_ != 0);  // explicit on (1) or AUTO (-1)
-    ghostProj_ = wantGhost;                       // provisional; AUTO may fall back below
+    ghostProj_ = wantGhost;
+    if (!wantGhost && (!dist_ || dist_->rank() == 0))
+      noteApertureByHand();
     ghostSampled_ = (ghostSampledReq_ == 1) && wantGhost;
     // D1/D2 (docs/amr_march_perf_and_distributed_plan.md): the mixed-level cut band is
     // DISTRIBUTED. The sampled builders probe through the LeafHalo seam inside
@@ -847,8 +854,8 @@ class AmrFlow {
 
   /// The ghost projection solves the pressure of the largest component of the binary graph and pins
   /// the others (findPocketCells). Between closed domain faces another one may be a whole channel:
-  /// with one above PocketCells::kMaxBetweenClosedFaces cells AUTO takes the aperture projection
-  /// and an explicit request throws (docs/amr_domain_bc.md §4.6). In a fully periodic box every
+  /// with one above PocketCells::kMaxBetweenClosedFaces cells setSolid throws
+  /// (docs/amr_domain_bc.md §4.6). In a fully periodic box every
   /// component but the largest is pinned, whatever its size.
   ///
   /// Leaves the binary openness in pres_ and the pockets in gpPockets_ for buildPressureHierarchy.
@@ -872,26 +879,27 @@ class AmrFlow {
       gpPockets_ = std::move(pocket);
   }
 
-  /// The ghost-projection overlay (classic or sampled); AUTO may fall back to the aperture scheme.
+  /// The ghost-projection overlay (classic or sampled); throws where it cannot be used.
   template <class SdfFn>
   void buildProjectionOverlay(SdfFn& sdfFn, GhostOverlay& hov, GhostOverlaySampled& hovS,
                               SetupProfiler& prof) {
     if (ghostSampled_) {  // mixed-level cut band: sample-slot overlay, no band-margin probe
+      if (!acceptUnstable_)
+        requireOneCutLevel(globalCutCellLevels());
       const auto gfine = globalFineExtent();
       hovS = buildGhostOverlaySampled(*t_, pres_, sdfFn, gpMatrixOrder_, gpRhsOrder_, origin_,
                                       &gfine, shiftD_, /*discovery=*/false, gpsRho_, gpsMaxN_);
       if (hovS.domainFace >= 0)
         throwGhostAtDomainFace("the mixed-level cut band reaches", hovS.domainFace);
       prof.phase("buildGhostOverlaySampled");
-    } else if (ghostProj_) {  // probe the band margin; explicit request throws on violation, AUTO
-                              // falls
+    } else if (ghostProj_) {  // probe the band margin; a violation throws
       bool viol = false;
       int face = -1;  // a domain face within the closure reach
       hov =
           buildGhostOverlay(*t_, pres_, mom_.sdfCRaw(), gpMatrixOrder_, gpRhsOrder_, &viol, &face);
       if (dist_) {
         // COLLECTIVE band-margin decision: the flag is agreed across ranks before anyone
-        // commits (one rank throwing/falling back alone would deadlock the MG collectives).
+        // commits (one rank throwing alone would deadlock the MG collectives).
         int lv = viol ? 1 : 0, gv = 0;
         MPI_Allreduce(&lv, &gv, 1, MPI_INT, MPI_LOR, dist_->comm());
         viol = gv != 0;
@@ -901,25 +909,30 @@ class AmrFlow {
     }
   }
 
-  /// The closure reach of the ghost overlay is not regular: an explicit request throws, AUTO takes
-  /// the aperture projection. `face` is the domain face within the reach, −1 for a level boundary.
-  void rejectGhostOverlay(int face) {
+  /// The octree levels of the cut cells over all ranks (cutCellLevels).
+  unsigned globalCutCellLevels() const {
+    unsigned levels = cutCellLevels(*t_, pres_, [this](Index j) { return mom_.isFluid(j); });
+    if (dist_)
+      MPI_Allreduce(MPI_IN_PLACE, &levels, 1, MPI_UNSIGNED, MPI_BOR, dist_->comm());
+    return levels;
+  }
+
+  /// The closure reach of the ghost overlay is not regular. `face` is the domain face within the
+  /// reach, −1 for a level boundary.
+  [[noreturn]] void rejectGhostOverlay(int face) {
     if (ghostProjReq_ == 1 && face >= 0)
       throwGhostAtDomainFace("the ±2 closure reach of a cut cell ends behind", face);
     if (ghostProjReq_ == 1)
       throw std::runtime_error(
           "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "
           "boundary — widen the refineToSdf band margin");
-    ghostProj_ = false;
-    gpPockets_ = {};
-    takeApertureScheme(
-        "fell back to",
-        face >= 0 ? "a cut cell is within two cells of domain face '" + domainFaceName(face) + "'"
-                  : "the finest band is too thin for the ghost overlay",
-        domain_.active());
+    if (face >= 0)
+      throwNoSchemeBetweenFaces("a cut cell is within two cells of domain face '" +
+                                domainFaceName(face) + "'");
+    throwThinFineLayer();
   }
-  /// A pocket too large to pin: an explicit request throws, AUTO takes the aperture projection.
-  void rejectGhostPockets(const PocketCells& pocket) {
+  /// A pocket too large to pin, between closed domain faces.
+  [[noreturn]] void rejectGhostPockets(const PocketCells& pocket) {
     const std::string what =
         "the solid cuts the fluid between the domain faces into " +
         std::to_string(pocket.components) +
@@ -929,8 +942,7 @@ class AmrFlow {
     if (ghostProjReq_ == 1)
       throw std::runtime_error("amr ghost projection: " + what +
                                "; use set_ghost_projection(False), which solves every part");
-    ghostProj_ = ghostSampled_ = false;
-    takeApertureScheme("took", what, domain_.active());
+    throwNoSchemeBetweenFaces(what);
   }
   /// Pressure openness, the pressure multigrid (single-rank or distributed), its bottom and
   /// nullspace.
@@ -1785,8 +1797,9 @@ class AmrFlow {
   // finishAdapt conservatively remaps u and the accumulated rotational p onto the new mesh
   // (minmod-limited linear transferField) and rebuilds every solver structure via setSolid. The
   // caller must keep the cut band at the finest level on the new mesh (refineToSdf the geometry
-  // band again after a solution-driven adapt): the ghost overlay build throws / auto-falls-back
-  // exactly as in setSolid. uf restarts from the ½-average fallback for one step.
+  // band again after a solution-driven adapt): the rebuild throws exactly as setSolid does,
+  // and finishAdapt can be called again once the mesh is repaired. uf restarts from the ½-average
+  // fallback for one step.
 
   /// Snapshot the octree topology + (u, p) ahead of an external mesh mutation. Distributed:
   /// the mutation is distributedAdapt (+ the driver's geometry-band re-refinement + balance),
@@ -2740,8 +2753,8 @@ class AmrFlow {
                               // DEFAULT since 2026-08-18, mirroring flow's collocated
                               // set_collocated_scheme("gauge-exact")
   bool ghostProj_ = false;    // RESOLVED projection mode (set by setSolid from the request)
-  int8_t ghostProjReq_ = -1;  // -1 = AUTO (DEFAULT since 2026-08-25: ghost, aperture fallback
-                              // on thin band), 0 = explicit aperture, 1 = explicit ghost
+  int8_t ghostProjReq_ = -1;  // -1 = AUTO (DEFAULT since 2026-08-25: ghost), 0 = explicit
+                              // aperture, 1 = explicit ghost
   int apertureOrder_ = 2;     // aperture estimator order (setApertureOrder; default 2)
   int gpMatrixOrder_ = 2, gpRhsOrder_ = 2;  // closure orders (2,2 = the production pair; the
                                             // (1,2) mixed form is march-unstable at scale)
@@ -2806,6 +2819,7 @@ class AmrFlow {
   GhostOverlayDev gpOv_;       // closure overlay (empty unless setGhostProjection)
   bool ghostSampled_ = false;  // RESOLVED sampled mode (set by setSolid)
   int8_t ghostSampledReq_ = 0;      // setGhostSampled request (mixed-level cut band)
+  bool acceptUnstable_ = false;     // setGhostSampled: cut cells at several levels allowed
   double gpsRho_ = 2.2;             // sampled band: LS cloud radius factor (setGhostSampled)
   long gpsMaxN_ = 0;                // sampled band: nearest-N candidate cap, 0 = uncapped
   GhostOverlaySampledDev gpOvS_;    // sample-slot overlay (empty unless sampled)

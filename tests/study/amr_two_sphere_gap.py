@@ -122,7 +122,7 @@ def permeability(N, g, n, cf, tol=1e-7, max_steps=20000, dt=60.0, advection=Fals
     fl.set_advection(advection)
     if not SEAM:
         fl.diagnostics.set_seam_reconstruction(False)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     # UNCONDITIONAL: cf=0 must SELECT the standard scheme. The quadratic scheme has been the
     # DEFAULT since 2026-09-21, so `if cf:` silently turned a --cf 0 sweep into a second copy of
     # the --cf 1 sweep (the defect repaired in amr_two_sphere_diverge_probe.py the same day).

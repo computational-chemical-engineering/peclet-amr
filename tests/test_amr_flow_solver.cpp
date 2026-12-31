@@ -394,7 +394,7 @@ void test_seam_sampled() {
     fl.setBodyForce(1e-3, 0, 0);
     fl.setGhostProjection(true, 2, 2);
     if (sampled)
-      fl.setGhostSampled(true);
+      fl.setGhostSampled(true, 2.2, 0, /*acceptUnstable=*/true);
     fl.setSolid(sdf);
     for (int s2 = 0; s2 < 8; ++s2)
       fl.step(400, 40);
@@ -461,7 +461,7 @@ void test_seam_sampled() {
     hfl.setDt(1e6);
     hfl.setBodyForce(1e-3, 0, 0);
     hfl.setGhostProjection(true, 2, 2);
-    hfl.setGhostSampled(true);
+    hfl.setGhostSampled(true, /*acceptUnstable=*/true);
     hfl.setSolid(sdf);
     for (int s2 = 0; s2 < 8; ++s2)
       hfl.step(/*momSweeps=*/400, /*presIters=*/12, /*presSweeps=*/2);

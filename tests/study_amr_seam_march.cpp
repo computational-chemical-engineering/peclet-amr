@@ -144,7 +144,7 @@ void setup(oracle::AmrFlow<21>& fl, const BO& t, double h0, double dt, bool samp
   fl.setAdvection(false);
   fl.setGhostProjection(true, 2, 2);
   if (sampled)
-    fl.setGhostSampled(true);
+    fl.setGhostSampled(true, /*acceptUnstable=*/true);
   if (cfScheme)
     fl.setCfScheme(cfScheme);
   fl.setSolid(sdfSphere);

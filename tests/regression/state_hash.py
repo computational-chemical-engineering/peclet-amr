@@ -82,7 +82,7 @@ def case_sampled_graded(amr, out):
     t = amr.Octree(cells=[32, 32, 32], lmax=1, origin=[0, 0, 0], extent=[1.0, 1.0, 1.0])
     t.refine_to_sdf_graded(sph, lambda x, y, z: 0 if x < 0.5 else 1, band=2.0)
     fl = make_flow(amr, t)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     fl.set_solid(sph)
     for _ in range(3):
         fl.step(mom_iters=60, pres_iters=40)
@@ -163,7 +163,7 @@ def case_dist_sampled(amr, comm, out):
     f = np.where(c[:, 0] < 0.5, np.sin(25.0 * c[:, 0]) * np.cos(25.0 * c[:, 1]), 0.0)
     d.adapt(f, 0.2, 0.05, finest_level=0)
     fl = make_flow(amr, d)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     fl.set_solid(sph)
     for _ in range(3):
         fl.step(mom_iters=60, pres_iters=40)

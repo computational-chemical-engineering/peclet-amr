@@ -36,7 +36,7 @@ def probe(N, g, n, cf, dt, mom_mg, steps):
     fl = amr.Flow(t, 1.0, MU, dt)
     fl.set_body_force(FX, 0.0, 0.0)
     fl.set_advection(False)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     fl.set_cf_scheme(cf)  # UNCONDITIONAL: cf=0 must SELECT the standard scheme, not fall through
     fl.diagnostics.set_momentum_mg(mom_mg)
     fl.set_solid(make_sdf(N, g))

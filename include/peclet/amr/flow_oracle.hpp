@@ -49,6 +49,7 @@
 #include "peclet/amr/ghost_projection.hpp"  // directional ghost overlay (setGhostProjection)
 #include "peclet/amr/ghost_projection_sampled.hpp"  // mixed-level sampled overlay (setGhostSampled)
 #include "peclet/amr/poisson.hpp"
+#include "peclet/amr/projection_limits.hpp"
 #include "peclet/core/common/types.hpp"
 
 // Retired from the production path: this serial Gauss-Seidel host driver is kept ONLY as the
@@ -118,7 +119,11 @@ class AmrFlow {
   /// setGhostProjection (call it too, with the closure orders); replaces the finest-band
   /// contract (no band throw) and the openness rule by the level-aware canonical form
   /// (makeBinaryOpenFnMixed). Host-oracle only. Call before setSolid.
-  void setGhostSampled(bool on) { ghostSampledReq_ = on ? 1 : 0; }
+  /// `acceptUnstable` as in the device AmrFlow.
+  void setGhostSampled(bool on, bool acceptUnstable = false) {
+    ghostSampledReq_ = on ? 1 : 0;
+    acceptUnstable_ = acceptUnstable;
+  }
   /// Coarse/fine (2:1) interface scheme (cf_scheme.hpp): 0 = standard two-point flux (default,
   /// 1st-order at level boundaries, bit-identical legacy path), 1 = Martin–Cartwright tangential
   /// quadratic (2nd-order). Applied to everything the STEADY solution feels: the momentum
@@ -145,9 +150,11 @@ class AmrFlow {
     presMG_.build(*t_, h0_);
     presMG_.setOrigin(origin_);
     // Resolve the projection mode (mirrors the device AmrFlow). DEFAULT = AUTO: the ghost
-    // (fluid-only) projection, falling back to the aperture with a stderr notice on a
-    // band-margin violation; explicit setGhostProjection(true) keeps the hard throw.
+    // (fluid-only) projection; a band-margin violation throws. The aperture projection is taken
+    // only by name, setGhostProjection(false).
     ghostProj_ = (ghostProjReq_ != 0);
+    if (!ghostProj_)
+      noteApertureByHand();
     ghostSampled_ = ghostProj_ && (ghostSampledReq_ == 1);
     if (ghostProj_ && !ghostSampled_) {
       bool viol = false;
@@ -157,13 +164,12 @@ class AmrFlow {
           throw std::runtime_error(
               "amr ghost projection: an overlay row's ±2 closure reach crosses a 2:1 level "
               "boundary — widen the refineToSdf band margin");
-        ghostProj_ = false;
-        fprintf(stderr,
-                "peclet::core AmrFlow(oracle): AUTO scheme fell back to the aperture projection "
-                "(the finest band is too thin for the ghost overlay).\n");
+        throwThinFineLayer();
       }
     }
     if (ghostSampled_) {  // mixed-level cut band: sample-slot overlay, no band-margin throw
+      if (!acceptUnstable_)
+        requireOneCutLevel(cutCellLevels(*t_, pres_, [this](Index j) { return mom_.isFluid(j); }));
       gpOvS_ = buildGhostOverlaySampled(*t_, pres_, sdfFn, gpMatrixOrder_, gpRhsOrder_, origin_);
       // Momentum ξ-row seam correction (plan §6.2): lagged deferred-correction CSR replacing
       // the position-inconsistent (and wrong-β) raw ξ rows by the row-local virtual stencil.
@@ -900,7 +906,7 @@ class AmrFlow {
   bool advect_ = true;        // momentum advection ON by default, as AmrFlow (off ⇒ Stokes)
   bool ghostGrad_ = true;     // directional ghost gradient on cut cells (setGhostGradient)
   bool ghostProj_ = false;    // RESOLVED projection mode (set by setSolid from the request)
-  int8_t ghostProjReq_ = -1;  // -1 = AUTO (DEFAULT: ghost, aperture fallback on thin band),
+  int8_t ghostProjReq_ = -1;  // -1 = AUTO (DEFAULT: ghost),
                               // 0 = explicit aperture, 1 = explicit ghost
   int apertureOrder_ = 2;     // aperture estimator order (setApertureOrder; default 2)
   int gpMatrixOrder_ = 2, gpRhsOrder_ = 2;  // closure orders (2,2 = the production pair; the
@@ -908,6 +914,7 @@ class AmrFlow {
   GhostOverlay gpOv_;                       // closure overlay (finest-band rows)
   bool ghostSampled_ = false;               // RESOLVED sampled mode (set by setSolid)
   int8_t ghostSampledReq_ = 0;              // setGhostSampled request (mixed-level prototype)
+  bool acceptUnstable_ = false;             // setGhostSampled: several cut levels allowed
   GhostOverlaySampled gpOvS_;               // sample-slot overlay (mixed-level cut band)
   CfCsr gpsMomDelta_;                       // momentum ξ-row seam correction (plan §6.2)
   std::vector<double> maskC_;               // 1 = coupled row (Krylov subspace), 0 = pinned

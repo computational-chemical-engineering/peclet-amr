@@ -118,7 +118,7 @@ def permeability(arm, N, gapfn, cf=1, tol=1e-7, max_steps=6000, dt=60.0):
     fl = amr.Flow(t, 1.0, MU, dt)
     fl.set_body_force(FX, 0.0, 0.0)
     fl.set_advection(False)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     if cf:
         fl.set_cf_scheme(cf)
     C, R = load_pack(N)

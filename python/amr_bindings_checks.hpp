@@ -303,10 +303,10 @@ void setGhostProjection(F& f, bool on, int matrix_order, int rhs_order) {
   f.set_ghost_projection(on, matrix_order, rhs_order);
 }
 template <class F>
-void setGhostSampled(F& f, bool on, double rho, long max_samples) {
+void setGhostSampled(F& f, bool on, double rho, long max_samples, bool accept_unstable) {
   positive("set_ghost_sampled", "rho", rho, "dimensionless, a factor on the cell width");
   count("set_ghost_sampled", "max_samples", max_samples, 0);
-  f.set_ghost_sampled(on, rho, max_samples);
+  f.set_ghost_sampled(on, rho, max_samples, accept_unstable);
 }
 /// set_pressure / set_velocity before set_solid (or between begin_adapt and finish_adapt) wrote
 /// num_leaves values into unallocated state: refused with the RuntimeError step() raises there.

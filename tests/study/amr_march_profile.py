@@ -95,7 +95,7 @@ def make_flow(drv, geom, arm, N, gapfn):
         fl = amr.Flow(tree, 1.0, 0.1, 60.0)
         fl.set_body_force(1e-3, 0.0, 0.0)
     fl.set_advection(False)
-    fl.set_ghost_sampled(True)
+    fl.set_ghost_sampled(True, accept_unstable=True)
     fl.set_cf_scheme(1)
     if geom == "bed":
         C, R = drv.load_pack(N)

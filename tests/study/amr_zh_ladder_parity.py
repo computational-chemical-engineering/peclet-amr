@@ -25,7 +25,7 @@ def fields(N, cf, sampled, steps=200):
     fl.set_body_force(1e-3, 0.0, 0.0)
     fl.set_advection(False)
     if sampled:
-        fl.set_ghost_sampled(True)
+        fl.set_ghost_sampled(True, accept_unstable=True)
     if cf:
         fl.set_cf_scheme(cf)
     fl.set_solid(make_sdf(N))

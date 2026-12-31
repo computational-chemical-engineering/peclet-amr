@@ -120,7 +120,7 @@ def drag(arm, N, cf, sampled=True, tol=1e-8, max_steps=40000, dt=60.0, quiet=Fal
     fl.set_body_force(f, 0.0, 0.0)
     fl.set_advection(False)
     if sampled:
-        fl.set_ghost_sampled(True)
+        fl.set_ghost_sampled(True, accept_unstable=True)
     if cf:
         fl.set_cf_scheme(cf)
     fl.set_solid(make_sdf(N))

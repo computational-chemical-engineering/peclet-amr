@@ -4,11 +4,13 @@
 //               DistributedOctree the aperture projection still removes one pressure constant for
 //               both (docs/amr_domain_bc.md §4.5), and the pressure solve diverges, at np = 1 too
 //   one NaN     a velocity that is not finite in one cell of one rank
+//   refusals    what setSolid refuses (projection_limits.hpp), each caused by the cells of one rank
 //   steady      channel flow, 2000 steps (400 with several ranks on a GPU), most of
 //               them at the steady state, where the pressure solve starts from round-off: no throw
 // A rank that throws alone would leave the others in a collective, hence the ctest TIMEOUT.
 #include <mpi.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -91,7 +93,75 @@ void checkThrow(const char* what, int step, const std::string& message, int late
   PECLET_AMR_CHECK_EQ(first, last);
 }
 
+/// Two spheres, each within one block at every rank count tested.
+double fromSphere(const Vec<3>& x, double center) {
+  double r2 = 0.0;
+  for (int a = 0; a < 3; ++a)
+    r2 += (x[a] - center) * (x[a] - center);
+  return std::sqrt(r2) - 0.15;
+}
+double twoSpheres(const Vec<3>& x) {
+  return std::min(fromSphere(x, 0.25), fromSphere(x, 0.75));
+}
+
+/// Refine the cells within `band` finest cells of the sphere at `center` to the finest level.
+void refineAt(DO& t, double center, double band) {
+  constexpr double h = 1.0 / 32;
+  t.local().refineIf([&](auto code, unsigned level) {
+    if (level == 0)
+      return false;
+    const auto lo = DO::M::from_code(code).decode();
+    const double w = h * (1u << level);
+    Vec<3> x{};
+    for (std::size_t a = 0; a < 3; ++a)
+      x[a] = h * (static_cast<long>(lo[a]) + t.blockFineOrigin()[a]) + 0.5 * w;
+    return std::fabs(fromSphere(x, center)) <= 0.5 * std::sqrt(3.0) * w + band * h;
+  });
+  t.balance();
+}
+
+/// The message of setSolid; it must be the same on every rank.
+std::string refusal(AmrFlow<kBits>& f) {
+  std::string message;
+  try {
+    f.setSolid(twoSpheres);
+  } catch (const std::runtime_error& e) {
+    message = e.what();
+  }
+  const double length = static_cast<double>(message.size());
+  PECLET_AMR_CHECK_EQ(reduced(length, MPI_MIN), reduced(length, MPI_MAX));
+  return message;
+}
+
+void refusals() {
+  DO t;
+  AmrGeometry<3> geo;
+  geo.setIsotropic(1.0 / 32);
+  t.init(IVec<3>{16, 16, 16}, 1, geo, {true, true, true}, MPI_COMM_WORLD);
+  refineAt(t, 0.25, 4.0);
+  AmrFlow<kBits> f;
+  f.initMpi(t);
+  f.setGhostSampled(true);
+  const std::string mixed = refusal(f);  // one sphere in fine cells, the other in coarse ones
+  PECLET_AMR_CHECK(mixed.find("accept_unstable=True") != std::string::npos);
+  f.setGhostSampled(true, 2.2, 0, /*acceptUnstable=*/true);
+  PECLET_AMR_CHECK(refusal(f).empty());
+
+  f.setGhostSampled(false);
+  refineAt(t, 0.75, 0.0);
+  const std::string thin = refusal(f);
+  PECLET_AMR_CHECK(thin.find("too thin for the default scheme") != std::string::npos);
+  refineAt(t, 0.75, 4.0);
+  PECLET_AMR_CHECK(refusal(f).empty());
+  f.setBodyForce(1.0, 0.0, 0.0);
+  f.setDt(0.01);
+  if (g_rank == 0)
+    std::printf("[divergence] refused: %s\n[divergence] refused: %s\n", mixed.c_str(),
+                thin.c_str());
+}
+
 void run() {
+  refusals();
   DO box;
   initBox(box, 16);
   {

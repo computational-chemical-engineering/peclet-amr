@@ -80,22 +80,16 @@ inline std::string domainFaceName(int face) {
                            "'; keep the solid clear of it or use set_ghost_projection(False)");
 }
 
-/// AUTO cannot use the ghost projection because of `why`. In a periodic box it takes the aperture
-/// projection (`how`) with a notice. With closed faces it refuses: that scheme can diverge, or
-/// settle on a wrong velocity, where solids touch or leave a narrow gap (docs/amr_domain_bc.md
-/// §4.6), so it must be selected by name.
-inline void takeApertureScheme(const char* how, const std::string& why, bool closedFaces) {
-  if (closedFaces)
-    throw std::runtime_error(
-        "amr projection scheme: the ghost projection cannot be used (" + why +
-        "), and the aperture projection is not chosen automatically with closed domain faces: it "
-        "can diverge or give a wrong velocity where solids touch or leave gaps narrower than about "
-        "two cells. Keep the solid more than two cells clear of the domain faces, or select it by "
-        "name, set_ghost_projection(False), and check the result under refinement");
-  std::fprintf(stderr,
-               "peclet::core AmrFlow: AUTO scheme %s the aperture projection (%s). Select "
-               "explicitly with setGhostProjection to silence this notice.\n",
-               how, why.c_str());
+/// AUTO cannot use the ghost projection between closed domain faces because of `why`. It does not
+/// take the aperture projection: that scheme can diverge, or settle on a wrong velocity, where
+/// solids touch or leave a narrow gap (docs/amr_domain_bc.md §4.6), so it must be selected by name.
+[[noreturn]] inline void throwNoSchemeBetweenFaces(const std::string& why) {
+  throw std::runtime_error(
+      "amr projection scheme: the ghost projection cannot be used (" + why +
+      "), and the aperture projection is not chosen automatically with closed domain faces: it "
+      "can diverge or give a wrong velocity where solids touch or leave gaps narrower than about "
+      "two cells. Keep the solid more than two cells clear of the domain faces, or select it by "
+      "name, set_ghost_projection(False), and check the result under refinement");
 }
 
 /// Reflect a world point that lies outside the box on a closed axis back into it.

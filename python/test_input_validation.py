@@ -241,6 +241,46 @@ def test_set_dt_after_set_solid_must_rebuild():
     f.step()
 
 
+def _ball(x, y, z):
+    return math.sqrt((x - 0.5)**2 + (y - 0.5)**2 + (z - 0.5)**2) - 0.25
+
+
+def _ball_flow(band, half=False):
+    """32^3 finest cells, fine within `band` cells of the ball, or of its half at x < 0.5."""
+    octree = amr.Octree([32, 32, 32], lmax=1, extent=[1.0, 1.0, 1.0])
+    octree.refine_to_sdf(lambda x, y, z: 1.0 if half and x > 0.5 else _ball(x, y, z), 0, band)
+    return octree, amr.Flow(octree, density=1.0, viscosity=0.05, dt=0.01)
+
+
+def test_thin_layer_of_finest_cells_is_refused(capfd):
+    """No silent change of the projection scheme; the refused object works after the cure."""
+    octree, f = _ball_flow(band=0.0)
+    with pytest.raises(RuntimeError, match=r"refine_to_sdf\(\.\.\., band=4\).*"
+                                           r"set_ghost_projection\(False\).*can blow up"):
+        f.set_solid(_ball)
+    octree.refine_to_sdf(_ball, 0, 4.0)
+    f.set_solid(_ball)
+    f.step()
+    assert f.num_leaves == octree.num_leaves == len(f.is_fluid())
+    assert "aperture" not in capfd.readouterr().err
+
+    _, g = _ball_flow(band=0.0)
+    g.set_ghost_projection(False)
+    g.set_solid(_ball)
+    assert capfd.readouterr().err.count("aperture projection chosen by hand") == 1
+
+
+def test_cut_cells_of_two_sizes_need_accept_unstable():
+    _, f = _ball_flow(band=2.0, half=True)
+    f.set_ghost_sampled(True)
+    with pytest.raises(RuntimeError, match=r"set_ghost_sampled\(True, accept_unstable=True\)"):
+        f.set_solid(_ball)
+    f.set_ghost_sampled(True, accept_unstable=True)
+    f.set_solid(_ball)
+    with pytest.raises(TypeError):
+        f.set_ghost_sampled(True, 2.2, 0, True)  # by name only
+
+
 def test_existing_checks_are_unchanged():
     """The checks that predate this file keep their RuntimeError and message."""
     with pytest.raises(RuntimeError, match=r"2\*\*lmax"):

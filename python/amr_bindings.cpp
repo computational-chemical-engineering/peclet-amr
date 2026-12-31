@@ -497,8 +497,8 @@ class Flow : public Releasable {
   void set_ghost_projection(bool on, int matrix_order, int rhs_order) {
     flow_.setGhostProjection(on, matrix_order, rhs_order);
   }
-  void set_ghost_sampled(bool on, double rho, long max_samples) {
-    flow_.setGhostSampled(on, rho, max_samples);
+  void set_ghost_sampled(bool on, double rho, long max_samples, bool accept_unstable) {
+    flow_.setGhostSampled(on, rho, max_samples, accept_unstable);
   }
   void set_cf_scheme(int scheme) { flow_.setCfScheme(scheme); }
 
@@ -530,6 +530,7 @@ class Flow : public Releasable {
     // setSolid.
     nb::gil_scoped_release nogil;
     flow_.setSolid([&](const Vec<3>& p) { return sdf(p[0], p[1], p[2]); });
+    n_ = flow_.numLeaves();  // the octree may have been refined since a refused set_solid
   }
 
   // Native union-of-spheres SDF — the porous-media geometry evaluated in C++ instead of through
@@ -567,6 +568,7 @@ class Flow : public Releasable {
                            Vec<3>{origin_[0], origin_[1], origin_[2]},
                            Vec<3>{extent_[0], extent_[1], extent_[2]}, wrapAll);
     flow_.setSolid(q);
+    n_ = flow_.numLeaves();  // as in set_solid
   }
 
   void set_outer_iterations(int n, double tol) { flow_.setOuterIterations(n, tol); }
@@ -1151,8 +1153,8 @@ NB_MODULE(_amr, m) {
            "f(x,y,z)->level giving the COARSEST acceptable level at a world point (0 = finest), "
            "so cut cells end up at SEVERAL levels — fine in throats/contacts, coarse on smooth "
            "caps. The band margin is measured in cells of the level being created (not in the "
-           "finest spacing as in refine_to_sdf). Requires Flow.set_ghost_sampled(True) — the "
-           "classic overlay contracts a uniform finest band and raises on these level jumps. "
+           "finest spacing as in refine_to_sdf). Requires Flow.set_ghost_sampled(True, "
+           "accept_unstable=True); read the warning there. "
            "Returns refinements performed.")
       .def("refine_to_gap_floor", &Octree::refine_to_gap_floor, nb::arg("sdf"), nb::arg("gap"),
            nb::arg("coarsest_level"), nb::arg("n") = 4.0, nb::arg("band") = 2.0,
@@ -1271,31 +1273,33 @@ NB_MODULE(_amr, m) {
            "Enable/disable momentum advection (high-order scheme SOU by default; implicit FOU + "
            "deferred correction). ON by default since 2026-10-24; False => Stokes (no inertia), "
            "which a creeping-flow script must now ask for.")
-      .def(
-          "set_ghost_projection", &chk::setGhostProjection<Flow>, nb::arg("on"),
-          nb::arg("matrix_order") = 2, nb::arg("rhs_order") = 2,
-          "DEFAULT since 2026-08-25 (AUTO: ghost; where it cannot be used, set_solid raises if the "
-          "box has closed faces, and takes the aperture projection with a stderr notice in a "
-          "periodic box): the fluid-only constraint scheme — family-free, "
-          "protocol-independent (flow's attractor-campaign verdicts; == "
-          "flow's set_collocated_scheme('ghost')). FULL directional ghost-cell projection (the "
-          "AMR port): binary-openness pressure operator + wall-anchored closure overlay on the "
-          "finest-band rows, MG-preconditioned BiCGStab, ghost-closed divergence constraint; "
-          "implies set_ghost_gradient. (matrix_order, rhs_order) closure orders: (2, 2) default "
-          "and the only pair cleared for production — the (1, 2) mixed form is march-UNSTABLE "
-          "above ~2000 spheres (flow hardening Phase A), kept callable for parity records only. "
-          "Raises if the finest band is too thin (a closure would cross a 2:1 boundary), or if "
-          "the box has closed faces (set_domain_bc) and the solid cuts off a part of the fluid of "
-          "more than 64 cells, since this scheme solves the pressure of the largest part only. "
-          "on=False selects the aperture projection. WARNING: where solids touch or leave gaps "
-          "narrower than about two cells it can diverge, or give a wrong velocity without an "
-          "error (docs/amr_domain_bc.md §4.6); check such a result under refinement. Call before "
-          "set_solid.")
+      .def("set_ghost_projection", &chk::setGhostProjection<Flow>, nb::arg("on"),
+           nb::arg("matrix_order") = 2, nb::arg("rhs_order") = 2,
+           "DEFAULT since 2026-08-25 (AUTO: ghost; where it cannot be used, set_solid raises and "
+           "says what to do): the fluid-only constraint scheme — family-free, "
+           "protocol-independent (flow's attractor-campaign verdicts; == "
+           "flow's set_collocated_scheme('ghost')). FULL directional ghost-cell projection (the "
+           "AMR port): binary-openness pressure operator + wall-anchored closure overlay on the "
+           "finest-band rows, MG-preconditioned BiCGStab, ghost-closed divergence constraint; "
+           "implies set_ghost_gradient. (matrix_order, rhs_order) closure orders: (2, 2) default "
+           "and the only pair cleared for production — the (1, 2) mixed form is march-UNSTABLE "
+           "above ~2000 spheres (flow hardening Phase A), kept callable for parity records only. "
+           "Raises if the finest band is too thin (a closure would cross a 2:1 boundary), or if "
+           "the box has closed faces (set_domain_bc) and the solid cuts off a part of the fluid of "
+           "more than 64 cells, since this scheme solves the pressure of the largest part only. "
+           "on=False selects the aperture projection. WARNING: with touching or nearly touching "
+           "solids (gaps narrower than about two cells) the velocity can blow up, or be wrong "
+           "without an error (docs/amr_domain_bc.md §4.6); check such a result under refinement. "
+           "Every set_solid then writes one line about it to stderr. Call before set_solid.")
       .def("set_ghost_sampled", &chk::setGhostSampled<Flow>, nb::arg("on"), nb::arg("rho") = 2.2,
-           nb::arg("max_samples") = 0L,
+           nb::arg("max_samples") = 0L, nb::kw_only(), nb::arg("accept_unstable") = false,
            "MIXED-LEVEL CUT BAND (docs/amr_mixed_level_cut_band_plan.md): allow cut cells at "
-           "MULTIPLE octree levels — the finest-band contract is dropped. Chain entries that "
-           "cross a 2:1 boundary become degree-2 LS virtual samples at the uniform closure "
+           "MULTIPLE octree levels — the finest-band contract is dropped. WARNING: with solid "
+           "surfaces in cells of several sizes the velocity can blow up where solids touch or "
+           "nearly touch. set_solid raises there unless accept_unstable=True is given; the cure "
+           "is to refine all solid surfaces to the finest level. With all of them in cells of "
+           "one size the argument has no effect. Chain entries that cross a 2:1 boundary become "
+           "degree-2 LS virtual samples at the uniform closure "
            "positions (identity weights at same level, so a uniform finest band is BIT-IDENTICAL "
            "to set_ghost_sampled(False)); face classification uses the level-aware canonical "
            "openness; the momentum xi-row seam correction and the wall-aware C/F tangential "
@@ -1374,8 +1378,7 @@ NB_MODULE(_amr, m) {
            "tolerance; the choice moves cost and robustness, not the answer. Leave it on: "
            "on=False exists to A/B the driver on a compatible problem. It has NO effect under the "
            "ghost projection -- the default scheme -- whose nonsymmetric operator is always "
-           "solved by MG-preconditioned BiCGStab; it acts with set_ghost_projection(False) or "
-           "where the default fell back to the aperture projection. flow's "
+           "solved by MG-preconditioned BiCGStab; it acts with set_ghost_projection(False). flow's "
            "`Solver.set_pressure_pcg` is the same selector, but flow has no stationary driver "
            "(on=False raises there) and takes the cap and tolerance as its max_iter / rtol "
            "arguments. Takes effect at the next step()/project(); on a DISTRIBUTED Flow pass "

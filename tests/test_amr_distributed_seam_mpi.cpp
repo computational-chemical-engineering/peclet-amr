@@ -87,7 +87,7 @@ void configure(AmrFlow<kBits>& f) {
   f.setBodyForce(1.0, 0.0, 0.0);
   f.setDt(1e6);
   f.setGhostProjection(true, 2, 2);
-  f.setGhostSampled(true);
+  f.setGhostSampled(true, 2.2, 0, /*acceptUnstable=*/true);
   f.setSolid(sphereSdf);
 }
 

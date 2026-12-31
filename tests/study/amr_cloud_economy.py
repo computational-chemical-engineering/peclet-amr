@@ -50,7 +50,7 @@ def march(bed, tree, C, R, N, tol, max_steps, np_, rho=2.2, max_samples=0):
     fl = amr.Flow(tree, 1.0, bed.MU, 60.0)
     fl.set_body_force(bed.FX, 0.0, 0.0)
     fl.set_advection(False)
-    fl.set_ghost_sampled(True, rho=rho, max_samples=max_samples)
+    fl.set_ghost_sampled(True, rho=rho, max_samples=max_samples, accept_unstable=True)
     fl.set_cf_scheme(1)
     t0 = time.time()
     fl.set_solid_spheres(C, np_.array([R]), True)
