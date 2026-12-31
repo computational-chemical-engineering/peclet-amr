@@ -729,7 +729,7 @@ class AmrFlow {
         // the overlay classification) fall through to the level-aware gradOfDir cascade.
         const Index r = gpOvS_.rowOf[static_cast<std::size_t>(i)];
         if (r >= 0)
-          return gpsDirGrad(gpOvS_, r, fld, c, 1.0 / pres_.cellWidth(i));
+          return gpsDirGrad(gpOvS_, r, fld, c, 1.0 / pres_.cellWidth(i, c));
       }
       return gradOfDir(fld, i, c);  // cut band: no C/F faces (band contract) ⇒ no cf delta
     }
@@ -752,7 +752,7 @@ class AmrFlow {
   // same-level); 0 when sandwiched. Never reads a solid-centered (decoupled) value — O(h²) and
   // exactly gauge-invariant.
   double gradOfDir(const std::vector<double>& fld, Index i, int c) const {
-    const double h = pres_.cellWidth(i);
+    const double h = pres_.cellWidth(i, c);
     auto F = [&](Index j) { return fld[static_cast<std::size_t>(j)]; };
     // Pocket cells (fragmentation guard) count as solid: their φ is pinned/decoupled.
     auto ok = [&](Index j) {

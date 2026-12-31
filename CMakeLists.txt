@@ -242,6 +242,12 @@ if(PECLET_AMR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/python/test_domain_bc.py")
     set_tests_properties(python_domain_bc PROPERTIES LABELS "python"
       ENVIRONMENT "${_py_env};OMP_NUM_THREADS=1")
+    # Cells of unequal width with a solid: the rotated problem gives the rotated answer.
+    add_test(NAME python_stretched_cells
+             COMMAND "${Python_EXECUTABLE}" -m pytest -q -p no:cacheprovider
+                     "${CMAKE_CURRENT_SOURCE_DIR}/python/test_stretched_cells.py")
+    set_tests_properties(python_stretched_cells PROPERTIES LABELS "python"
+      ENVIRONMENT "${_py_env};OMP_NUM_THREADS=1")
     # The shipped type stub packaging/_amr.pyi lists every public name of the extension.
     add_test(NAME python_stub_sync
              COMMAND "${Python_EXECUTABLE}" -m pytest -q -p no:cacheprovider

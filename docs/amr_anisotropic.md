@@ -280,3 +280,6 @@ the triple; lmax = 2 divides each spacing by 4.
   not find it; np = 1 stops being bitwise; or a scheme turns out not to be expressible per axis —
   §5 argues none does; if the implementer finds one, the note is wrong and the finding goes into
   the report with the evidence.
+
+**31 Dec 2026, found late: three places still took the x width on every axis** (the gradient of the cut cells: `flow.hpp`, `flow_oracle.hpp`, `buildSampledGradCsr`; the wall probes of `buildMomSeamDelta`). One sphere, one cell width W times the others, the problem rotated: mean velocity -.4 / +.4 % at W = 1.5,
+-.8 / +1.1 % at 2, blow-up at 3 with the long axis y or z. The gates above missed it because they had walls and pressure gradients on one axis at a time. Gate now: `python/test_stretched_cells.py` (three axes, W = 1 to 3; uniform, refined, wall at two levels). Cubic cells: same bytes.

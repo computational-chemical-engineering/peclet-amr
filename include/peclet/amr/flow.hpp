@@ -2578,8 +2578,8 @@ class AmrFlow {
     };
     for (Index s = 0; s < m; ++s) {
       const Index i = cells[static_cast<std::size_t>(s)];
-      const double h = pres_.cellWidth(i);
       for (int a = 0; a < 3; ++a) {
+        const double h = pres_.cellWidth(i, a);
         const std::size_t o = static_cast<std::size_t>(s) * 9 + static_cast<std::size_t>(a) * 3;
         for (int k = 0; k < 3; ++k)
           idx[o + static_cast<std::size_t>(k)] = i;  // safe defaults (w = 0)

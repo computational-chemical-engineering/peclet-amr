@@ -1158,8 +1158,8 @@ struct MomSeamRows {
   /// - virtual row / rscale_v: the row-local xi stencil on the overlay's virtual +-1 samples.
   void virtualRow(Index i, Index r, double sdfC, double sdfNv[6],
                   std::vector<ScalarEnt>& ent) const {
-    // Phase 3: the ROW-LOCAL beta per axis (`docs/amr_anisotropic.md` §3). `h` is the row's
-    // cellWidth on axis 0; the other two come from the same leaf.
+    // Phase 3: the ROW-LOCAL beta per axis (`docs/amr_anisotropic.md` §3). The widths are the
+    // row's own.
     double beta[3];
     for (int d = 0; d < 3; ++d) {
       const double hd = pres.cellWidth(i, d);
@@ -1221,7 +1221,6 @@ inline CfCsr buildMomSeamDelta(const GhostOverlaySampled& ov, const BlockOctree<
                                Vec<3> origin, double idiag, double mu, long* nSkipped = nullptr,
                                std::array<long, 3> frameShift = {}) {
   const Index n = t.numLeaves();
-  const double h0 = pres.cellWidth(0) / static_cast<double>(Index(1) << t.level(0));
   std::vector<std::vector<detail::ScalarEnt>> per(static_cast<std::size_t>(n));
   long skipped = 0;
   const detail::MomSeamRows<Bits, Mom> rows{t, pres, ov, mom, idiag, mu};
@@ -1238,14 +1237,15 @@ inline CfCsr buildMomSeamDelta(const GhostOverlaySampled& ov, const BlockOctree<
     Vec<3> c{};
     for (int d = 0; d < 3; ++d)
       c[d] = origin[d] +
-             (static_cast<double>(b[0][d]) + static_cast<double>(frameShift[d]) + 0.5 * s) * h0;
-    const double h = pres.cellWidth(i);
+             (static_cast<double>(b[0][d]) + static_cast<double>(frameShift[d]) + 0.5 * s) *
+                 (pres.cellWidth(i, d) / s);
     const double sdfC = sdf(c);
     double sdfNv[6];
     bool anyGhost = false;
     for (int k = 0; k < 6; ++k) {
       Vec<3> p = c;
-      p[k / 2] += ((k % 2 == 0) ? +1.0 : -1.0) * h;  // k even = plus side (AmrCutCell::neighbor)
+      // k even = plus side (AmrCutCell::neighbor)
+      p[k / 2] += ((k % 2 == 0) ? +1.0 : -1.0) * pres.cellWidth(i, k / 2);
       sdfNv[k] = sdf(p);
       if (sdfNv[k] < 0.0)
         anyGhost = true;
@@ -1328,9 +1328,9 @@ inline GhostGradCsrHost buildSampledGradCsr(const GhostOverlaySampled& ov,
     if (!isCut(i))
       continue;
     g.cell.push_back(i);
-    const double h = pres.cellWidth(i);
     const Index r = ov.rowOf[static_cast<std::size_t>(i)];
     for (int a = 0; a < 3; ++a) {
+      const double h = pres.cellWidth(i, a);
       if (r >= 0) {
         auto fl = [&](int q) {
           return ov.sampFluid[static_cast<std::size_t>(r * 15 + a * 5 + (q + 2))] != 0;
