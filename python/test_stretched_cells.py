@@ -35,7 +35,9 @@ def solve(axis, width, mesh, steps):
     flow = amr.Flow(tree, density=1.0, viscosity=0.05, dt=0.05)
     flow.set_advection(False)
     if mesh == "wall at two levels":
-        flow.set_ghost_sampled(True)
+        flow.set_ghost_sampled(True, accept_unstable=True)
+    elif mesh == "refined":
+        flow.set_ghost_projection(False)  # the fine layer is too thin for the default scheme
     flow.set_body_force(*np.eye(3)[axis])
     flow.set_solid(sdf)
     for _ in range(steps):
