@@ -40,6 +40,12 @@ judgement call in the moment.
 - **MG-as-solver with a Picard outer loop projects ONCE per step**, never inside the loop.
 - **Projection, MG transfers and V-cycle orchestration are deliberately NOT consolidated** onto a
   shared abstraction — that separation is intentional.
+- **`setSolid` refuses a projection scheme that can blow up; it never changes the scheme or warns instead**
+  (USER, 2026-12-31, Decision Desk card `amr-refuse-switch`, option A; `projection_limits.hpp`). (1) AUTO throws where the
+  layer of finest cells is too thin for the ghost projection; it does not take the aperture projection. (2) The mixed-level
+  cut band throws on cut cells of several levels unless `accept_unstable=True` is given. (3) The aperture projection is taken
+  by name only and says so on stderr. Reason: on dense sphere beds both schemes blow up (`docs/amr_domain_bc.md` §4.6).
+  Each refusal is lifted when the repair of that scheme has passed its gates, by a new recorded decision.
 - **Collocated Navier–Stokes pressure and forces go INSIDE the implicit momentum predictor — never a
   face acceleration added after the viscous solve (the Basilisk `centered.h` "kick").** Added after
   the implicit solve, the projection removes the lagged pressure exactly, so the velocity update is
@@ -201,15 +207,16 @@ Header-only under `include/peclet/amr/` (namespace `peclet::amr`; `common.hpp` c
   transport.
   The immersed boundary has **two projection schemes**. The default (AUTO since 2026-08-25) is the
   **ghost projection** — `ghost_projection.hpp`, the fluid-only constraint scheme, selected
-  explicitly with `setGhostProjection(true)`; where it cannot be used, AUTO throws with closed domain faces, and
-  takes the older aperture projection with a stderr notice in a periodic box. **The aperture projection can diverge or give a
+  explicitly with `setGhostProjection(true)`; where it cannot be used, AUTO throws. The older aperture projection
+  is taken only by name, `setGhostProjection(false)`, with one stderr line per `setSolid`. **The aperture projection can diverge or give a
   wrong velocity where solids touch** (`docs/amr_domain_bc.md` §4.6). `(2, 2)` closure orders
   are the only pair cleared for production.
   On top of that sits the **mixed-level cut band** (`ghost_projection_sampled.hpp`,
   `AmrFlow::setGhostSampled` / Python `Flow.set_ghost_sampled`): it drops the uniform-finest-band
   contract so cut cells may live at SEVERAL octree levels — closure chain entries that cross a 2:1
   boundary become degree-2 least-squares virtual samples, and identity weights at same level keep a
-  uniform band bit-identical to the classic path. Its mesh-generator side is
+  uniform band bit-identical to the classic path. With cut cells at several levels `setSolid` throws unless
+  `acceptUnstable` / `accept_unstable=True` is given (settled decisions above). Its mesh-generator side is
   `refine.hpp::refineToSdfGraded` / `gapFloorTarget` (Python `Octree.refine_to_sdf_graded` /
   `refine_to_gap_floor`). **DISTRIBUTED since 2026-08-30** (rungs D0–D2): the least-squares clouds
   are a deterministic probe set resolved through `probeSlot` (never a search over the local leaf
@@ -217,8 +224,8 @@ Header-only under `include/peclet/amr/` (namespace `peclet::amr`; `common.hpp` c
   clouds read ghost slots like any other CSR the step consumes. Acceptance: np=1 bitwise vs
   single-rank, np=2/4 in the ~3e-7 march class (`tests/test_amr_distributed_seam_mpi.cpp`).
   The two cloud-economy knobs of the M2a study are **explicit arguments** since 2026-09-10 (QUALITY_PLAN
-  D3 — no environment variable changes a result): `setGhostSampled(on, rho = 2.2, maxSamples = 0)` /
-  `set_ghost_sampled(on, rho=2.2, max_samples=0)` — `rho` the LS radius factor, `max_samples` the
+  D3 — no environment variable changes a result): `setGhostSampled(on, rho = 2.2, maxSamples = 0, acceptUnstable = false)` /
+  `set_ghost_sampled(on, rho=2.2, max_samples=0, *, accept_unstable=False)` — `rho` the LS radius factor, `max_samples` the
   nearest-N candidate cap (0 = uncapped). The defaults are exactly the shipped behaviour; do not
   change them in production without reading the M2a table.
   Read `docs/amr_mixed_level_cut_band_plan.md` before touching any of it: it holds the design (§4),

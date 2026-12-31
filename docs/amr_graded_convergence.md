@@ -36,7 +36,8 @@ Geometry, chosen so that one thing at a time can break it:
   scheme, nothing else.
 
 **Which projection path these numbers were taken on, since it is not the obvious one.** These
-graded meshes trip the AUTO fallback —
+graded meshes tripped the AUTO fallback, which existed until 31 Dec 2026 (since then `set_solid` raises there;
+`graded_poiseuille_ladder.py` names the aperture projection at n = 32) —
 
 ```
 AmrFlow: AUTO scheme fell back to the aperture projection

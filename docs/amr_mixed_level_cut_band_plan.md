@@ -4,6 +4,10 @@
 (the AMR ghost port + graded-mesh record) and flow's `../../flow/doc/collocated_invisible_subspace.md` /
 `../../flow/doc/fluid_only_constraint_plan.md` (the campaign verdicts that constrain any design here).*
 
+**Limit (2026-12-31).** With cut cells at several levels the velocity can blow up where solids touch or nearly touch, so
+`set_solid` raises unless `set_ghost_sampled(True, accept_unstable=True)` was called. It is lifted when the repair of this
+scheme has passed its gates. The calls quoted below predate the argument.
+
 **Status (2026-08-27): PHASE 2 COMPLETE — the gate passed and the design is measured.** The
 Snellius verdict came in 2026-08-25 and the ghost projection is the production default suite-wide
 (flow c672014, core 7472306). Phase 0 (M1–M3) is done (§8); Phase 1 rungs 1–4 are done (momentum

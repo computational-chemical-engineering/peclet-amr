@@ -42,6 +42,10 @@ contract lives in the umbrella repository's `docs/` ([architecture](https://gith
   quadratic coarse/fine schemes (`cf_scheme.hpp`, the default), scalar transport
   (`scalar_transport.hpp`), and the whole step multi-rank through the leaf halo. Single-rank and
   np=1 are bit-identical.
+  **Two limits.** The default scheme needs a layer of finest cells around every solid that is a few cells wide; if it is
+  too thin, `set_solid` stops with an error that says how to widen it. The two alternatives can blow up when solids touch
+  or nearly touch: the older scheme, `set_ghost_projection(False)`, on any mesh, and `set_ghost_sampled(True)` when solid
+  surfaces lie in cells of several sizes, which therefore also needs `accept_unstable=True`.
 - **Pressure multigrid below the root brick** (`poisson.hpp`, `distributed_flow_mg.hpp`,
   `mg_stage.hpp`, `amg_bottom.hpp`, `mg_predict.hpp`) — a coarser level is the same octree with its
   root *lifted* (`BlockOctree::liftRoot`), so the hierarchy keeps coarsening past the root brick

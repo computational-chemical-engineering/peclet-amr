@@ -281,7 +281,12 @@ counted on one side only, and the ghost gradient reads a neighbor through a clos
 - With any closed face, `setSolid` throws under AUTO where the ghost projection cannot be used. This refuses valid cases too: every solid
   within two cells of a closed face, e.g. one sphere near a wall or a solid that touches it, and two regions of more than 64 cells each.
   `set_ghost_projection(False)` still runs them; check the result under refinement.
-- In a periodic box AUTO still takes the aperture projection with a notice when the finest band is too thin.
+- In a periodic box AUTO took the aperture projection with a notice when the finest band was too thin. Since 31 Dec 2026 `setSolid` throws
+  there too, and asks for a wider layer of finest cells. With closed faces the same message is given where a level boundary is the cause.
+- `set_ghost_projection(False)` writes one line about this limit to stderr at every `setSolid`.
+- The mixed-level cut band can blow up on such beds as well: with cut cells of several levels `setSolid` throws unless
+  `set_ghost_sampled(True, accept_unstable=True)` was called (31 Dec 2026).
+- Each refusal is lifted when the repair of that scheme has passed its gates.
 - `step` throws when the norm of the velocity exceeds 100 times ‖u at the start‖ + (Σ dt |f|/ρ + U) √V, U the largest speed prescribed
   at a domain face so far (`VelocityBound`). The former check saw only the pressure solve of one step and non-finite values; in these runs every
   pressure solve converges, so it did not act even at max u 1e143. A wrong velocity below the bound is not detected.
