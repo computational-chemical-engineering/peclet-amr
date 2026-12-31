@@ -48,10 +48,12 @@
 #ifndef PECLET_AMR_GHOST_PROJECTION_HPP
 #define PECLET_AMR_GHOST_PROJECTION_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "peclet/amr/block_octree.hpp"
@@ -237,40 +239,60 @@ inline auto makeBinaryOpenFn(SdfFn sdfFn, double h0) {
   return makeBinaryOpenFn(std::forward<SdfFn>(sdfFn), detail::filledVec<3>(h0));
 }
 
-/// The fluid cells the ghost projection decouples, as findPocketCells finds them.
+/// The parts of the fluid under the ghost projection, as findPocketCells finds them. The large ones
+/// keep their pressure equation, each with a constant of its own; the small ones, the pockets, are
+/// decoupled. The counts are over all ranks.
 struct PocketCells {
-  std::vector<char> cell;  ///< per leaf: 1 = pocket
-  int components = 0;      ///< connected components of the fluid
-  Index count = 0;         ///< pocket cells
-  Index largest = 0;       ///< cells of the largest pocket
+  std::vector<char> cell;    ///< per leaf, and per ghost slot of another rank's leaf: 1 = pocket
+  int components = 0;        ///< connected components of the fluid
+  Index count = 0;           ///< pocket cells
+  std::vector<int> part;     ///< per leaf: its large part, −1 = in none
+  std::vector<Index> large;  ///< cells of each large part
 
-  /// False for ghost slots (beyond the leaves) and when no search was made.
+  /// False for the ghosts of closed domain faces and when no search was made.
   bool contains(Index i) const {
     const auto k = static_cast<std::size_t>(i);
     return k < cell.size() && cell[k];
   }
 
-  /// The largest pocket that may be pinned between closed domain faces: about 4 x 4 x 4 cells, a
-  /// region the grid resolves. A larger one can be a channel of its own, which without a pressure
-  /// flows wrongly. Counted in cells, not in volume, since that is what "resolved" means.
-  static constexpr Index kMaxBetweenClosedFaces = 64;
+  /// A component of at most this many cells is a pocket, unless no component is larger: then the
+  /// largest one is kept. About 4 x 4 x 4 cells, a region the grid resolves: a larger one can be a
+  /// channel of its own, which without a pressure flows wrongly. Counted in cells, not in volume,
+  /// since that is what "resolved" means. Left over: a thin channel
+  /// through the periodic box with no more cells than this is pinned, although it carries a flow,
+  /// and that flow is wrong (a wavy tube of 32 cells: 2.15 times its velocity alone).
+  static constexpr Index kMaxPinned = 64;
+
+  /// Why the ghost projection is refused between closed domain faces, for messages.
+  std::string refusal() const {
+    std::vector<Index> size = large;
+    std::sort(size.rbegin(), size.rend());
+    return "the solid cuts the fluid between the domain faces into " + std::to_string(components) +
+           " parts, and the second largest has " + std::to_string(size.at(1)) +
+           " cells; the ghost projection is not validated there for a second part of more than " +
+           std::to_string(kMaxPinned) + " cells";
+  }
 };
 
-/// Fragmentation guard (the AMR port of flow's host-BFS pocket guard): the BINARY coupled-face
-/// graph (a face couples two cells iff its binary openness is 1) can FRAGMENT on tight-throat /
-/// enclosed geometries — each pocket then carries its own constant null vector and BiCGStab
-/// breaks down (fields → 1e152, measured in flow on RCP packings). Returns the fluid
-/// cells OUTSIDE the largest connected component (the pockets). Pocket cells are
-/// projection-DECOUPLED by the caller (pinned φ=0, excluded from the mean and from the
-/// directional gradients). Scope note (deferred, as in flow's first version): closure rows
-/// adjacent to a pocket may still use pocket-cell velocities as sliver sources — physical
-/// (sealed-pocket u ≈ 0) and local.
+/// The components of the BINARY coupled-face graph (a face couples two cells iff its binary
+/// openness is 1). Tight throats and enclosed volumes fragment it. No row of the ghost operators
+/// and no directional gradient reads a cell of another component, so each component carries its own
+/// constant null vector, and BiCGStab breaks down if only one mean is removed for all (fields →
+/// 1e152, measured in flow on RCP packings).
+///
+/// A component of more than PocketCells::kMaxPinned cells is a large part: the caller removes its
+/// mean by itself (buildPartMeans). The cells of the others are projection-DECOUPLED by the caller
+/// (pinned φ=0, excluded from the means and from the directional gradients), which spares a
+/// reduction per void and loses only the slow creep a body force drives there.
+///
+/// With `ranks` of a DistributedOctree it is collective, `t` is the block of this rank, and the
+/// ghost slots of `pres` and `sdfC` hold at least the leaves across the faces of its leaves.
 template <unsigned Bits>
 inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoisson<3, Bits>& pres,
-                                   const std::vector<double>& sdfC) {
+                                   const std::vector<double>& sdfC,
+                                   const LeafRanks<Bits>& ranks = {}) {
   const Index n = t.numLeaves();
   const auto at = [](Index i) { return static_cast<std::size_t>(i); };
-  const LeafRanks<Bits> ranks;
   std::vector<Index> key(at(n), -1);
   hostParFor(n, [&](Index i) {
     if (sdfC[at(i)] > 0.0)
@@ -280,27 +302,33 @@ inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoiss
   for (Index i = 0; i < n; ++i)
     if (sdfC[at(i)] > 0.0)
       pres.forEachFaceNeighbor(i, [&](Index j, Real, int, double alpha) {
-        if (alpha > 0.5 && !pres.isDomainGhost(j))
+        // The cell on the finer side of a face decides whether it is open.
+        if (alpha > 0.5 && !pres.isDomainGhost(j) && pres.levelOf(j) >= pres.levelOf(i))
           sets.join(i, j);
       });
-  const MainSets main = sets.mainSets(ranks, std::numeric_limits<Index>::max());
+  MainSets main = sets.mainSets(ranks, PocketCells::kMaxPinned + 1);
   PocketCells pocket;
   pocket.components = static_cast<int>(main.sets);
   pocket.count = main.leavesOther();
-  pocket.largest = main.largestOther;
   pocket.cell.assign(at(n), 0);
   for (Index i = 0; i < n; ++i)
     pocket.cell[at(i)] = sdfC[at(i)] > 0.0 && main.part[at(i)] < 0;
+  ranks.refresh(pocket.cell);
+  pocket.part = std::move(main.part);
+  pocket.large = std::move(main.size);
   return pocket;
 }
 
-/// The notice of a solver that goes on with the ghost projection and pins the pockets.
+/// The notice of a solver whose fluid has several components.
 inline void notePocketCells(const PocketCells& pocket) {
   if (pocket.components > 1)
     std::fprintf(stderr,
-                 "[peclet.amr] ghost projection: binary coupled-face graph fragments into %d "
-                 "components — decoupling %lld pocket cells outside the main component\n",
-                 pocket.components, static_cast<long long>(pocket.count));
+                 "[peclet.amr] ghost projection: the fluid has %d separate parts; the pressure is "
+                 "solved in %d of them, and not in the others, of at most %lld cells each (%lld "
+                 "cells together)\n",
+                 pocket.components, static_cast<int>(pocket.large.size()),
+                 static_cast<long long>(PocketCells::kMaxPinned),
+                 static_cast<long long>(pocket.count));
 }
 
 // ---- host (oracle) delta appliers --------------------------------------------------------------

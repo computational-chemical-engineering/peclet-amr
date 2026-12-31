@@ -791,11 +791,11 @@ void test_adapt_midrun() {
   PECLET_AMR_CHECK(std::fabs(uCont - uCold) / uCold < 1e-3);  // same fixed point
 }
 
-// Fragmentation guard: a hollow solid shell seals an interior fluid pocket — the binary
-// coupled-face graph fragments (the pocket carries its own null vector; without the guard the
-// ghost BiCGStab breaks down, fields → 1e152 in flow's RCP measurement). With findPocketCells
-// the pocket rows are decoupled: the solve stays healthy, the outer flow is sane, and the
-// sealed pocket's velocity stays ~0 (its no-slip enclosure).
+// Fragmentation guard: a hollow solid shell seals an interior part of the fluid — the binary
+// coupled-face graph fragments (each part carries its own null vector; with one mean for both the
+// ghost BiCGStab breaks down, fields → 1e152 in flow's RCP measurement). The inner part has 1208
+// cells, so it keeps its pressure equation (PocketCells::kMaxPinned): the outer flow is sane, and
+// the pressure in the cavity balances the body force, so nothing moves there.
 void test_pocket_guard() {
   const unsigned L = 5;  // 32^3
   BO t = uniformFine(L);
@@ -841,10 +841,7 @@ void test_pocket_guard() {
               outMax, inMax);
   PECLET_AMR_CHECK(std::isfinite(mean) && mean > 0.0);  // no breakdown / blow-up
   PECLET_AMR_CHECK(outMax < 1.0);                       // bounded outer flow
-  // The decoupled pocket cannot build a counter-pressure, so the body force drives a small
-  // viscous-limited creep (~f·L²/μ) — bounded and well below the outer flow, not exactly zero
-  // (the guard sacrifices pocket physics for solvability, as in flow).
-  PECLET_AMR_CHECK(inMax < 0.05 * outMax);
+  PECLET_AMR_CHECK(inMax < 1e-6 * outMax);
 }
 
 // The optional Helmholtz-MG momentum preconditioner (setMomentumMG) must not change the

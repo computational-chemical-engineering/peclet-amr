@@ -377,10 +377,15 @@ the upgraded stencil stays bounded (~30, the normal conservative-flux O(1)); nev
 anywhere. (Convex graded regions have no corners — the earlier a-priori numbers were already
 corner-free.)
 
-**Fragmentation guard** — `findPocketCells` BFS's the binary coupled-face graph; fluid
-components outside the largest are decoupled pockets (pinned φ, excluded from the mean and from
-the directional gradients). Sealed-cavity ctest: 2 components, 1208 pocket cells, healthy
-BiCGStab, pocket creep bounded at the viscous scale.
+**Fragmentation guard** — `findPocketCells` finds the components of the binary coupled-face graph,
+over all ranks. L is block diagonal over them. Block k has the constant as null vector and a left
+null vector w_k that is not constant, so L_k φ = b is solvable only after a constant
+c_k = (w_k·b)/(w_k·1) is taken off b in all its rows. `gpProject` removes the volume mean of each
+component by itself, which does that and leaves the divergence c_k in every row, as for a component
+alone in the box. One mean for all components meets only one of these conditions. Components of at
+most 64 cells are decoupled instead (pinned φ, excluded from the means and from the directional
+gradients); until 31 Dec 2026 all but the largest were, and a second wavy tube flowed 5.4 % too
+slowly. Left over: a thin channel through the periodic box with no more than 64 cells is pinned too.
 
 **Distributed adaptive refinement** — validated on the current build: `python/test_amr.py`
 (distributed refine/balance/gather/weighted-ORB rebalance with field migration + the

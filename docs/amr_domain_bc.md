@@ -248,19 +248,19 @@ Allowed if no overlay row of a cut cell reaches a domain ghost within ±2 cells.
 band violation; an explicit request throws, and since 30 Dec 2026 AUTO throws too (below). On a sphere at finite Re the two projections differ by 0.24 % [R]. The mixed-level sampled band refuses any
 chain or cloud that touches a domain face. `findPocketCells` must skip neighbors `j ≥ n`.
 
-**Two or more parts.** The ghost projection solves the pressure of the largest component of the BINARY graph (a face joins two cells if
-both centers are fluid) and pins the others (`findPocketCells`). Between closed faces another one may be a whole channel, which then
-flows without a pressure. Therefore, with a closed face, the size of the pinned components decides:
+**Two or more parts.** The ghost projection solves the pressure of every component of the BINARY graph (a face joins two cells if
+both centers are fluid) with more than 64 cells (`PocketCells::kMaxPinned`, about 4 × 4 × 4 cells, a region the grid resolves), each
+with a constant of its own (`gpProject`), and pins the smaller ones (`findPocketCells`; if none is larger, all but the largest). Until
+31 Dec 2026 it solved only the largest one: in a periodic box a separate channel flowed without a pressure, and between closed faces
+such a solid was refused. The refusal stands, as several large parts between closed faces have not been validated:
 
-- One of them has more than 64 cells (`PocketCells::kMaxBetweenClosedFaces`, about 4 × 4 × 4 cells, a region the grid resolves): AUTO
-  and an explicit request throw, and name `set_ghost_projection(False)`.
-- All have 64 cells or fewer: they are pinned, and the ghost projection is used. This holds also for two real parts of the fluid of
+- With a closed face, two components have more than 64 cells: AUTO and an explicit request throw, and name `set_ghost_projection(False)`.
+- Otherwise the ghost projection is used. This holds also for two real parts of the fluid of
   which the smaller one is that small, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
   drives a slow creep in it. Take the aperture projection where such a cavity matters.
 
 The count is in cells (leaves), not volume. The components are not the parts of §4.5: a plate thinner than one cell, centered in a layer
-of cells, leaves one part of the aperture geometry but two components. A fully periodic box pins every component but the largest,
-whatever its size, as before.
+of cells, leaves one part of the aperture geometry but two components.
 
 Measured with such a plate (half thickness 0.3 h, centered in a layer of cells, walls on y):
 

@@ -201,6 +201,8 @@ class AmrFlow {
       PocketCells pocket = findPocketCells(*t_, pres_, mom_.sdfCRaw());
       notePocketCells(pocket);
       gpPocket_ = std::move(pocket.cell);
+      gpPart_ = std::move(pocket.part);
+      gpNumParts_ = pocket.large.size();
       maskC_.assign(static_cast<std::size_t>(t_->numLeaves()), 0.0);
       for (Index i = 0; i < t_->numLeaves(); ++i)
         maskC_[static_cast<std::size_t>(i)] =
@@ -622,23 +624,24 @@ class AmrFlow {
   }
 
   // Project onto the coupled subspace: pin decoupled rows (solid-centered + overlay rows with no
-  // phi coupling) to 0, remove the volume-weighted mean over the coupled cells (the constant null
-  // mode of the connected fluid region — computed over coupled cells ONLY, like maskSolid).
+  // phi coupling) to 0, remove the volume-weighted mean over the coupled cells of each large part
+  // of the fluid (its constant null mode — computed over coupled cells ONLY, like maskSolid).
   void gpProject(std::vector<double>& v) const {
     const Index n = t_->numLeaves();
-    double su = 0.0, sv = 0.0;
+    std::vector<double> su(gpNumParts_, 0.0), sv(gpNumParts_, 0.0);
+    const auto partOf = [this](std::size_t s) { return static_cast<std::size_t>(gpPart_[s]); };
     for (Index i = 0; i < n; ++i) {
       const std::size_t s = static_cast<std::size_t>(i);
       v[s] *= maskC_[s];
       if (maskC_[s] > 0.0) {
         const double V = pres_.cellVolume(i);
-        su += V * v[s];
-        sv += V;
+        su[partOf(s)] += V * v[s];
+        sv[partOf(s)] += V;
       }
     }
-    const double m = (sv > 0.0) ? su / sv : 0.0;
-    for (Index i = 0; i < n; ++i)
-      v[static_cast<std::size_t>(i)] -= maskC_[static_cast<std::size_t>(i)] * m;
+    for (std::size_t s = 0; s < static_cast<std::size_t>(n); ++s)
+      if (maskC_[s] > 0.0)
+        v[s] -= su[partOf(s)] / sv[partOf(s)];
   }
 
   // MG-preconditioned BiCGStab on the nonsymmetric ghost pressure operator
@@ -922,6 +925,8 @@ class AmrFlow {
   CfCsr gpsMomDelta_;                       // momentum ξ-row seam correction (plan §6.2)
   std::vector<double> maskC_;               // 1 = coupled row (Krylov subspace), 0 = pinned
   std::vector<char> gpPocket_;              // fragmentation guard: 1 = decoupled pocket cell
+  std::vector<int> gpPart_;                 // per leaf: its large part of the fluid, −1 = in none
+  std::size_t gpNumParts_ = 0;
   // DEFAULT since 2026-09-21 (user decision): the Martin-Cartwright tangential quadratic, NOT the
   // standard two-point flux. The register had already settled that "cf=1 is not optional on graded
   // meshes" and rejected cf=0 there, but the shipped default stayed standard, so a user who built a
