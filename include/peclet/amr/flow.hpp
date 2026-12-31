@@ -1530,7 +1530,8 @@ class AmrFlow {
     }
     // The staircase MG's fine level mirrors the sharp operator; refresh it so it picks up the
     // current advection state (hasAdv). (The Galerkin MG is the static viscous operator.)
-    if (momMGon_ && useStaircaseMG_)
+    // On a DistributedOctree there is no staircase hierarchy (buildVelocityMG).
+    if (momMGon_ && useStaircaseMG_ && !dist_)
       velMG_.setFineOp(momOp_);
   }
 

@@ -494,6 +494,22 @@ for wrap in (True, False):
     nsolid = np.array([comm.allreduce(int(k), MPI.SUM) for k in inside.sum(axis=0)])
     check(bool((nsolid > 20).all()), f"every sphere holds cells: {nsolid}")
 
+# The staircase velocity multigrid is not built on a DistributedOctree: Jacobi takes its place. Until
+# 2026-12-31 a step with advection wrote into the missing hierarchy and crashed.
+ustair = []
+for stair in (False, True):
+    dv = core_amr.DistributedOctree(cells=[16] * 3, lmax=0, extent=[1.0] * 3)
+    fv = core_amr.Flow(dv, density=1.0, viscosity=0.1, dt=0.01)
+    fv.set_advection(True)
+    fv.set_body_force(1.0, 0.0, 0.0)
+    fv.diagnostics.set_velocity_mg_staircase(stair)
+    fv.set_solid(lambda x, y, z: float(np.sqrt((x - 0.5)**2 + (y - 0.5)**2 + (z - 0.5)**2) - 0.3))
+    for _ in range(3):
+        fv.step()
+    ustair.append(np.asarray(fv.velocity(0)))
+check(np.abs(ustair[1] - ustair[0]).max() < 1e-6 * comm.allreduce(np.abs(ustair[0]).max(), MPI.MAX),
+      "set_velocity_mg_staircase on a DistributedOctree changes the velocity")
+
 # ----------------------------------------------------------------------------------------------
 total = comm.allreduce(fail, MPI.SUM)
 if rank == 0:
