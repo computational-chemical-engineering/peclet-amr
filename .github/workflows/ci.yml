@@ -9,8 +9,9 @@ name: CI
 #                   device (Kokkos) solver stack, the distributed octree / flow at np=1,2,4 — plus
 #                   (gcc) the Python module peclet.amr with test_amr.py serial + np=2 and the
 #                   state_hash byte gate.
-#   debug           gcc Debug, MPI ON: the same battery with assertions live (single-rank + mpi),
-#                   minus amr_flow_solver — the whole device step vs the oracle takes >40 min
+#   debug           gcc Debug, MPI ON: the same battery with assertions live, in two jobs, single-rank
+#                   and mpi (one job came too close to its 2 h limit). Without amr_flow_solver:
+#                   the whole device step vs the oracle takes >40 min
 #                   unoptimised on a 4-core runner (Release covers it); listed by `ctest -N`.
 #
 # What is NOT run here, and why (nothing is hidden — `ctest -N` lists it all):
@@ -140,9 +141,13 @@ jobs:
         run: PYTHONPATH=$PWD/build python3 -c "import mpi4py.MPI, peclet.amr; print('peclet.amr', peclet.amr.execution_space)"
 
   debug:
-    name: ubuntu / gcc / Kokkos OpenMP + MPI / Debug
+    name: ubuntu / gcc / Kokkos OpenMP + MPI / Debug / ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [single-rank, mpi]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -185,8 +190,13 @@ jobs:
             -DPECLET_AMR_BUILD_TESTS=ON -DPECLET_AMR_BUILD_PYTHON=OFF
       - name: Build
         run: cmake --build build -j
-      - name: Test (single-rank + MPI np=1,2,4; amr_flow_solver excluded, see header)
+      - name: Test (single-rank; amr_flow_solver excluded, see header)
+        if: matrix.part == 'single-rank'
         run: |
           ctest --test-dir build -N
           OMP_NUM_THREADS=2 ctest --test-dir build -LE "mpi|bench" -E "^amr_flow_solver$" --timeout 2400 --output-on-failure -j1
+      - name: Test (MPI np=1,2,4)
+        if: matrix.part == 'mpi'
+        run: |
+          ctest --test-dir build -N
           OMP_NUM_THREADS=1 ctest --test-dir build -L mpi -LE "np8|bench" --timeout 2400 --output-on-failure -j1
