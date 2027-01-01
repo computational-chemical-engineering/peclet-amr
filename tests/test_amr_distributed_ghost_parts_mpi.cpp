@@ -332,7 +332,12 @@ int main(int argc, char** argv) {
   Kokkos::initialize(argc, argv);
   int rank = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  const int steps = argc > 1 ? std::atoi(argv[1]) : 12;  // longer runs by hand
+#ifdef NDEBUG
+  const int defaultSteps = 12;
+#else
+  const int defaultSteps = 3;  // without optimisation 12 steps take over ten minutes
+#endif
+  const int steps = argc > 1 ? std::atoi(argv[1]) : defaultSteps;  // longer runs by hand
   testLabels(rank);
   const Tube wide{0.25, 0.25, 0.17, 0.05}, second{0.75, 0.75, 0.12, 0.03},
       third{0.25, 0.75, 0.12, 0.04};
