@@ -252,10 +252,13 @@ chain or cloud that touches a domain face. `findPocketCells` must skip neighbors
 both centers are fluid) with more than 64 cells (`PocketCells::kMaxPinned`, about 4 × 4 × 4 cells, a region the grid resolves), each
 with a constant of its own (`gpProject`), and pins the smaller ones (`findPocketCells`; if none is larger, all but the largest). A
 component that wraps around the box along the periodic axes counts as one of more than 64 cells, whatever its size. Until
-31 Dec 2026 it solved only the largest one: in a periodic box a separate channel flowed without a pressure, and between closed faces
+31 Dec 2026 it solved only the largest one (on a `DistributedOctree` all of them, with one constant together): in a periodic box a separate channel flowed without a pressure, and between closed faces
 such a solid was refused. The refusal stands, as several large parts between closed faces have not been validated:
 
 - With a closed face, two components have more than 64 cells or wrap around the periodic axes: AUTO and an explicit request throw, and name `set_ghost_projection(False)`.
+  This refuses more than until 31 Dec 2026 in a box that is thin and periodic along z: every closed void of the plane then wraps through z,
+  so three touching cylinders between walls, which enclose a void of 10 cells, are refused (they ran before, with that void pinned). Where such a
+  void does not matter, fill it as solid in the SDF.
 - Otherwise the ghost projection is used. This holds also for two real parts of the fluid of
   which the smaller one is that small and closed, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
   drives a slow creep in it. Take the aperture projection where such a cavity matters.
@@ -280,7 +283,8 @@ Beds of 60 touching spheres with walls on y, 12, 16 and 24 cells across, 3 beds 
 a steady mean velocity while max u goes from 0.058 to 0.197. Two faults are known: the flux from a fluid cell into a solid-centered one is
 counted on one side only, and the ghost gradient reads a neighbor through a closed face. Until they are repaired:
 - With any closed face, `setSolid` throws under AUTO where the ghost projection cannot be used. This refuses valid cases too: every solid
-  within two cells of a closed face, e.g. one sphere near a wall or a solid that touches it, and two regions of more than 64 cells each.
+  within two cells of a closed face, e.g. one sphere near a wall or a solid that touches it, and two regions that each have more than
+  64 cells or wrap around the periodic axes.
   `set_ghost_projection(False)` still runs them; check the result under refinement.
 - In a periodic box AUTO took the aperture projection with a notice when the finest band was too thin. Since 31 Dec 2026 `setSolid` throws
   there too, and asks for a wider layer of finest cells. With closed faces the same message is given where a level boundary is the cause.

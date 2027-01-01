@@ -456,6 +456,10 @@ void test_refusals() {
           f.setGhostSampled(sampled);
         },
         {"into 2 parts", "set_ghost_projection(False)"}, plate);
+  // A ring around 12 x 4 cells: few, but they wrap through z, so they are a channel along z.
+  refuses(
+      "a small part that wraps", box, walls, {"into 2 parts", "48 cells", "wraps around"},
+      [](const Vec<3>& x) { return std::fabs(std::hypot(x[0] - 0.5, x[1] - 0.5) - 0.2) - 0.07; });
   const Sdf atWall = [](const Vec<3>& x) { return std::hypot(x[0] - 0.5, x[1] - 0.2) - 0.11; };
   refuses(
       "explicit ghost projection", box,

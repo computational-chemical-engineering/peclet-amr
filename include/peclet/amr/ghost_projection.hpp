@@ -275,10 +275,11 @@ struct PocketCells {
 };
 
 /// The components of the BINARY coupled-face graph (a face couples two cells iff its binary
-/// openness is 1). Tight throats and enclosed volumes fragment it. No row of the ghost operators
+/// openness is 1). Tight throats and enclosed volumes fragment it. No row of the classic overlay
 /// and no directional gradient reads a cell of another component, so each component carries its own
-/// constant null vector, and BiCGStab breaks down if only one mean is removed for all (fields →
-/// 1e152, measured in flow on RCP packings).
+/// constant null vector (the clouds of the sampled overlay take every fluid cell in reach, so there
+/// it is not guaranteed; no coupling was found in the cases tried), and BiCGStab breaks down if
+/// only one mean is removed for all (fields → 1e152, measured in flow on RCP packings).
 ///
 /// A component of more than PocketCells::kMaxPinned cells, or one that wraps around the periodic
 /// box, is a large part: the caller removes its mean by itself (buildPartMeans). The cells of the
@@ -325,14 +326,18 @@ inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoiss
 
 /// The notice of a solver whose fluid has several components.
 inline void notePocketCells(const PocketCells& pocket) {
-  if (pocket.components > 1)
-    std::fprintf(stderr,
-                 "[peclet.amr] ghost projection: the fluid has %d separate parts; the pressure is "
-                 "solved in %d of them, and not in the others, of at most %lld cells each and "
-                 "closed within the periodic box (%lld cells together)\n",
-                 pocket.components, static_cast<int>(pocket.large.size()),
-                 static_cast<long long>(PocketCells::kMaxPinned),
-                 static_cast<long long>(pocket.count));
+  if (pocket.components <= 1)
+    return;
+  const std::string others = pocket.count == 0
+                                 ? ""
+                                 : ", and not in the others, of at most " +
+                                       std::to_string(PocketCells::kMaxPinned) +
+                                       " cells each and closed within the periodic box (" +
+                                       std::to_string(pocket.count) + " cells together)";
+  std::fprintf(stderr,
+               "[peclet.amr] ghost projection: the fluid has %d separate parts; the pressure is "
+               "solved in %d of them%s\n",
+               pocket.components, static_cast<int>(pocket.large.size()), others.c_str());
 }
 
 // ---- host (oracle) delta appliers --------------------------------------------------------------

@@ -2412,9 +2412,10 @@ class AmrFlow {
   // Two or more large parts: one mean per part. L is block diagonal over the parts, and L_k of part
   // k has the constant of the part as null vector and a left null vector w_k. L_k phi = b has a
   // solution only after a constant c_k is taken off b in the rows of part k. The mean removal does
-  // that, with c_k = (w_k . b) / (w_k . 1): exactly what the part would get alone. It leaves the
-  // divergence c_k in every row of the part, as in a run with one part (L is not symmetric, so c_k
-  // is not the mean of b). One mean for all parts could satisfy only one of these conditions.
+  // that, with c_k = (w_k . b) / (w_k . 1): exactly what the part would get alone. What c_k
+  // leaves of the divergence in the part is the same as in a run with one part (L is not symmetric,
+  // so c_k is not the mean of b). One mean for all parts could satisfy only one of these
+  // conditions.
   void gpProject(View<double> v) {
     const View<const double> invVol(gpOp0().invVol);
     if (!gpParts_.active()) {

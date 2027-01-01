@@ -381,10 +381,11 @@ corner-free.)
 over all ranks. L is block diagonal over them. Block k has the constant as null vector and a left
 null vector w_k that is not constant, so L_k φ = b is solvable only after a constant
 c_k = (w_k·b)/(w_k·1) is taken off b in all its rows. `gpProject` removes the volume mean of each
-component by itself, which does that and leaves the divergence c_k in every row, as for a component
+component by itself, which does that and leaves the same divergence as for a component
 alone in the box. One mean for all components meets only one of these conditions. Components of at
 most 64 cells that do not wrap around the periodic box are decoupled instead (pinned φ, excluded
-from the means and from the directional gradients); until 31 Dec 2026 all but the largest were, and
+from the means and from the directional gradients); until 31 Dec 2026 all but the largest were
+(on a `DistributedOctree` none was), and
 a second wavy tube flowed 5.4 % too slowly. A component wraps if it closes on itself only through
 the periodic faces: it is then a channel and carries a flow, whatever its size (a tube of 32 cells,
 pinned, flowed 2.15 times as fast as alone). The search carries for every cell the periodic box in
