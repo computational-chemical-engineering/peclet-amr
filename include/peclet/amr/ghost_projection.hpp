@@ -301,10 +301,13 @@ inline PocketCells findPocketCells(const BlockOctree<3, Bits>& t, const AmrPoiss
   LeafSets sets(std::move(key));
   for (Index i = 0; i < n; ++i)
     if (sdfC[at(i)] > 0.0)
-      pres.forEachFaceNeighbor(i, [&](Index j, Real, int, double alpha) {
+      pres.forEachFaceFull(i, [&](Index j, int axis, int dir, double, double, double alpha) {
         // The cell on the finer side of a face decides whether it is open.
-        if (alpha > 0.5 && !pres.isDomainGhost(j) && pres.levelOf(j) >= pres.levelOf(i))
-          sets.join(i, j);
+        if (alpha <= 0.5 || pres.isDomainGhost(j) || pres.levelOf(j) < pres.levelOf(i))
+          return;
+        std::array<long, 3> across = pres.loOf(i);  // a finest cell behind the face
+        across[at(axis)] += dir > 0 ? 1L << pres.levelOf(i) : -1L;
+        sets.join(i, j, ranks.boxOf(t, across));
       });
   MainSets main = sets.mainSets(ranks, PocketCells::kMaxPinned + 1);
   PocketCells pocket;

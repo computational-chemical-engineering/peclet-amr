@@ -90,7 +90,8 @@ endforeach()
   # host octree / halo / adapt / rebalance / Poisson + MG, and the device-resident distributed
   # view, leaf halo, momentum, flow MG, flow step, adaptive flow and the mixed-level seam, plus
   # the ladder below the root brick (amr_mg_lift_dist: the lockstep lift vs predictPressureLadder)
-  # and the throw of a diverged step (amr_distributed_divergence).
+  # the throw of a diverged step (amr_distributed_divergence), and the connected sets of leaves
+  # (amr_leaf_sets).
 set(_mpi_tests amr_distributed amr_distributed_poisson amr_distributed_mg amr_distributed_fv
                amr_distributed_graded_mg amr_distributed_openness amr_distributed_adapt
                amr_distributed_rebalance amr_leaf_halo
@@ -98,6 +99,7 @@ set(_mpi_tests amr_distributed amr_distributed_poisson amr_distributed_mg amr_di
                amr_distributed_flow_mg amr_distributed_flow amr_distributed_adaptflow
                amr_distributed_seam amr_distributed_cf amr_distributed_outer_stop
                amr_distributed_divergence amr_distributed_ghost_parts amr_mg_lift_dist
+               amr_leaf_sets
                amr_mg_tail amr_mg_bottom_dist amr_mg_stages)
 foreach(t IN LISTS _mpi_tests)
   _amr_test_exe(test_${t}_mpi)
@@ -110,6 +112,9 @@ foreach(np IN ITEMS 1 2 4 8)
   set_tests_properties(amr_distributed_outer_stop_np${np} amr_distributed_divergence_np${np}
                        PROPERTIES TIMEOUT 300)
 endforeach()
+
+# Three blocks: a cut that no power of two gives.
+peclet_amr_add_mpi_test(amr_leaf_sets_np3 test_amr_leaf_sets_mpi 3)
 
 # ---- byte-gate driver (NOT a ctest): tests/regression/state_hash.py runs it under mpirun ----------
 # regression_fv_dump  DistributedFvOperator (not exposed in peclet.amr) applied + Jacobi, hex dump
