@@ -135,13 +135,22 @@ Sdf randomLevelSet(unsigned seed) {
   };
 }
 
+/// The level set beside a straight tube of 2 x 2 x 16 = 64 cells along x, which touches no other
+/// part.
+Sdf withThinTube(const Sdf& other) {
+  return [other](const Vec<3>& x) {
+    const double r = std::hypot(x[1] - 0.5, x[2] - 0.5);
+    return std::max(std::min(other(x), r - 0.15), 0.07 - r);
+  };
+}
+
 void testLabels(int rank) {
   constexpr long n = 16;
   std::array<int, 3> cases{};  // with no large part, with one, with several
   int largest = 0;             // cells of the largest pocket
   int smallWraps = 0;          // parts of at most 64 cells that wrap around the box
-  for (unsigned seed = 0; seed < 40; ++seed) {
-    const Sdf sdf = randomLevelSet(seed);
+  for (unsigned seed = 0; seed < 44; ++seed) {
+    const Sdf sdf = seed < 40 ? randomLevelSet(seed) : withThinTube(randomLevelSet(seed));
     const Flood want = flood(n, sdf);
     if (want.size.empty())
       continue;
@@ -195,7 +204,7 @@ void testLabels(int rank) {
         "[ghost_parts] labels: %d level sets without a large part, %d with one, %d with "
         "more; largest pocket %d cells; %d parts of at most 64 cells wrap\n",
         cases[0], cases[1], cases[2], largest, smallWraps);
-  PECLET_AMR_CHECK(cases[0] > 0 && cases[1] > 0 && cases[2] > 0);
+  PECLET_AMR_CHECK(cases[0] > 0 && cases[1] > 0 && cases[2] > 0 && smallWraps >= 4);
 }
 
 // ---- tubes ----

@@ -268,8 +268,10 @@ class MergedSets {
     std::vector<char> seen(label_.size(), 0);
     for (std::size_t k = 0; k < label_.size(); ++k) {
       const auto root = static_cast<std::size_t>(sets_.find(static_cast<Index>(k)));
-      if (label_[k] >= 0 && !seen[root]++)
-        roots.push_back(root);
+      if (label_[k] < 0 || seen[root])
+        continue;
+      seen[root] = 1;
+      roots.push_back(root);
     }
     return roots;
   }
@@ -304,9 +306,11 @@ class LeafSets {
   }
   /// Join the sets of all leaves that have the same `tag` >= 0. `shared`: another rank may use this
   /// tag too; then every rank that does says so. A tag stands for one place in the domain; `shift`
-  /// is the box that holds the copy of that place next to leaf i, as in join.
+  /// is the box that holds the copy of that place next to leaf i, as in join. Nothing happens if
+  /// leaf i is in no set.
   void link(Index i, Index tag, bool shared, const BoxShift& shift) {
-    links_.push_back({tag, i, shared, shift});
+    if (keyOf(i) >= 0)
+      links_.push_back({tag, i, shared, shift});
   }
 
   /// Collective. Call it once, after all joins. Main: the sets of at least `minLeaves` leaves and

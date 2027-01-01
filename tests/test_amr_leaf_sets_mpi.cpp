@@ -7,6 +7,7 @@
 //            the domain is cut between ranks.
 //   random   level sets with many components
 // On cells of one size, on cells of three sizes, on a box of one block and on one of a single cell.
+//   chain    one set of more partial sets than a byte counts, without a mesh
 // np = 1, 2, 3, 4, 8.
 #include <algorithm>
 #include <array>
@@ -206,7 +207,7 @@ Walk check(Mesh& m, const Region& region, Count& count) {
   for (const bool tags : {false, true}) {
     LeafSets sets(key);
     for (Index i = 0; i < m.leaves(); ++i)
-      if (key[at(i)] >= 0)
+      if (tags || key[at(i)] >= 0)  // link and join leave out the leaves in no set themselves
         m.forEachFace(i, [&](Index slot, const Cell& across, const Cell& lower, int axis) {
           if (tags)
             sets.link(i, 3 * ranks.cellIndex(tree, lower) + axis, true, ranks.boxOf(tree, lower));
@@ -312,6 +313,20 @@ void testMesh(const char* name, Mesh& m, bool print) {
   PECLET_AMR_CHECK(m.n < 16 || (random.wrap < random.sets && random.several > 0));
 }
 
+/// Partial sets of one leaf each in a row, beside a set of two leaves: two sets, each listed once.
+void testChain() {
+  constexpr Index length = 1000;
+  std::vector<detail::SetRecord> records{{length, length, 2, {}}};
+  for (Index k = 0; k < length; ++k)
+    records.push_back({k, k, 1, {}});
+  for (Index k = 1; k < length; ++k)
+    records.push_back({k - 1, k, 0, {}});
+  const MainSets got = detail::MergedSets(records).choose(1);
+  PECLET_AMR_CHECK_EQ(got.sets, Index(2));
+  PECLET_AMR_CHECK_EQ(got.leaves, length + 2);
+  PECLET_AMR_CHECK(got.size == (std::vector<Index>{length, 2}));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -320,6 +335,7 @@ int main(int argc, char** argv) {
   int rank = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   {
+    testChain();
     Mesh one(16, 0, false, MPI_COMM_WORLD), graded(4, 2, true, MPI_COMM_WORLD);
     testMesh("cells of one size", one, rank == 0);
     testMesh("cells of three sizes", graded, rank == 0);
