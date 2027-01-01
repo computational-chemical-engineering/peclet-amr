@@ -198,24 +198,19 @@ class AmrFlow {
       }
       ghostGrad_ = true;  // the directional gradient is part of the scheme
       // Fragmentation guard (pockets decoupled) + coupled mask (1 = row in the Krylov space).
-      PocketCells pocket = findPocketCells(*t_, pres_, mom_.sdfCRaw());
-      notePocketCells(pocket);
-      gpPocket_ = std::move(pocket.cell);
-      gpPart_ = std::move(pocket.part);
-      gpNumParts_ = pocket.large.size();
+      gpPockets_ = findPocketCells(*t_, pres_, mom_.sdfCRaw());
+      notePocketCells(gpPockets_);
       maskC_.assign(static_cast<std::size_t>(t_->numLeaves()), 0.0);
       for (Index i = 0; i < t_->numLeaves(); ++i)
         maskC_[static_cast<std::size_t>(i)] =
-            (mom_.isFluid(i) && !(!gpPocket_.empty() && gpPocket_[static_cast<std::size_t>(i)]))
-                ? 1.0
-                : 0.0;
+            (mom_.isFluid(i) && !gpPockets_.contains(i)) ? 1.0 : 0.0;
       const GhostOverlay& rows = ghostSampled_ ? gpOvS_.base : gpOv_;
       for (Index r = 0; r < rows.n; ++r)
         if (!rows.coupled[static_cast<std::size_t>(r)])
           maskC_[static_cast<std::size_t>(rows.cell[static_cast<std::size_t>(r)])] = 0.0;
     } else {
       noteApertureByHand();
-      gpPocket_.clear();
+      gpPockets_ = {};
       pres_.buildOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
       presMG_.setOpenness([&](const Vec<3>& fc, int axis) { return faceFrac(sdfFn, fc, axis); });
     }
@@ -628,8 +623,10 @@ class AmrFlow {
   // of the fluid (its constant null mode — computed over coupled cells ONLY, like maskSolid).
   void gpProject(std::vector<double>& v) const {
     const Index n = t_->numLeaves();
-    std::vector<double> su(gpNumParts_, 0.0), sv(gpNumParts_, 0.0);
-    const auto partOf = [this](std::size_t s) { return static_cast<std::size_t>(gpPart_[s]); };
+    std::vector<double> su(gpPockets_.large.size(), 0.0), sv(su);
+    const auto partOf = [this](std::size_t s) {
+      return static_cast<std::size_t>(gpPockets_.part[s]);
+    };
     for (Index i = 0; i < n; ++i) {
       const std::size_t s = static_cast<std::size_t>(i);
       v[s] *= maskC_[s];
@@ -768,8 +765,7 @@ class AmrFlow {
     auto F = [&](Index j) { return fld[static_cast<std::size_t>(j)]; };
     // Pocket cells (fragmentation guard) count as solid: their φ is pinned/decoupled.
     auto ok = [&](Index j) {
-      return j >= 0 && mom_.isFluid(j) && t_->level(j) == t_->level(i) &&
-             !(!gpPocket_.empty() && gpPocket_[static_cast<std::size_t>(j)]);
+      return j >= 0 && mom_.isFluid(j) && t_->level(j) == t_->level(i) && !gpPockets_.contains(j);
     };
     const Index jp = pres_.periodicNeighbor(i, c, +1);
     const Index jm = pres_.periodicNeighbor(i, c, -1);
@@ -924,9 +920,7 @@ class AmrFlow {
   GhostOverlaySampled gpOvS_;               // sample-slot overlay (mixed-level cut band)
   CfCsr gpsMomDelta_;                       // momentum ξ-row seam correction (plan §6.2)
   std::vector<double> maskC_;               // 1 = coupled row (Krylov subspace), 0 = pinned
-  std::vector<char> gpPocket_;              // fragmentation guard: 1 = decoupled pocket cell
-  std::vector<int> gpPart_;                 // per leaf: its large part of the fluid, −1 = in none
-  std::size_t gpNumParts_ = 0;
+  PocketCells gpPockets_;                   // fragmentation guard: parts and decoupled cells
   // DEFAULT since 2026-09-21 (user decision): the Martin-Cartwright tangential quadratic, NOT the
   // standard two-point flux. The register had already settled that "cf=1 is not optional on graded
   // meshes" and rejected cf=0 there, but the shipped default stayed standard, so a user who built a
