@@ -257,8 +257,9 @@ such a solid was refused. The refusal stands, as several large parts between clo
 
 - With a closed face, two components have more than 64 cells or wrap around the periodic axes: AUTO and an explicit request throw, and name `set_ghost_projection(False)`.
   This refuses more than until 31 Dec 2026 in a box that is thin and periodic along z: every closed void of the plane then wraps through z,
-  so three touching cylinders between walls, which enclose a void of 10 cells, are refused (they ran before, with that void pinned). Where such a
-  void does not matter, fill it as solid in the SDF.
+  so three touching cylinders between walls, which enclose a void of 10 cells, are refused at 32 cells across (they ran before, with that void pinned). At 64 cells across the void has
+  more than 64 cells and was refused before too. Where such a void does not matter, fill it as solid in the SDF, with the single cells left at
+  the contacts: at 32 cells across the mean velocity outside the void is then the former one in all 9 printed digits.
 - Otherwise the ghost projection is used. This holds also for two real parts of the fluid of
   which the smaller one is that small and closed, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
   drives a slow creep in it. Take the aperture projection where such a cavity matters.

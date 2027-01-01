@@ -270,7 +270,9 @@ struct PocketCells {
     return "the solid cuts the fluid between the domain faces into " + std::to_string(components) +
            " parts, and the second largest has " + std::to_string(size.at(1)) +
            " cells; the ghost projection is not validated there for a second part of more than " +
-           std::to_string(kMaxPinned) + " cells, or for one that wraps around the periodic box";
+           std::to_string(kMaxPinned) +
+           " cells, or for one that wraps around the periodic box (fill such a part as solid if "
+           "its flow does not matter)";
   }
 };
 
