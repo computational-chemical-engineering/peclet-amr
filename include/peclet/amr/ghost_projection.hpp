@@ -255,12 +255,12 @@ struct PocketCells {
     return k < cell.size() && cell[k];
   }
 
-  /// A component of at most this many cells is a pocket, unless no component is larger: then the
-  /// largest one is kept. About 4 x 4 x 4 cells, a region the grid resolves: a larger one can be a
-  /// channel of its own, which without a pressure flows wrongly. Counted in cells, not in volume,
-  /// since that is what "resolved" means. Left over: a thin channel
-  /// through the periodic box with no more cells than this is pinned, although it carries a flow,
-  /// and that flow is wrong (a wavy tube of 32 cells: 2.15 times its velocity alone).
+  /// A component of at most this many cells is a pocket, unless it wraps around the periodic box.
+  /// If that leaves no large part, the largest component is kept. About 4 x 4 x 4 cells, a region
+  /// the grid resolves, counted in cells, not in volume, since that is what "resolved" means. A
+  /// component that closes on itself only through the periodic box is a channel and carries a flow,
+  /// whatever its size; pinned, that flow is wrong (a wavy tube of 32 cells: 2.15 times its
+  /// velocity alone).
   static constexpr Index kMaxPinned = 64;
 
   /// Why the ghost projection is refused between closed domain faces, for messages.
@@ -270,7 +270,7 @@ struct PocketCells {
     return "the solid cuts the fluid between the domain faces into " + std::to_string(components) +
            " parts, and the second largest has " + std::to_string(size.at(1)) +
            " cells; the ghost projection is not validated there for a second part of more than " +
-           std::to_string(kMaxPinned) + " cells";
+           std::to_string(kMaxPinned) + " cells, or for one that wraps around the periodic box";
   }
 };
 
@@ -280,10 +280,11 @@ struct PocketCells {
 /// constant null vector, and BiCGStab breaks down if only one mean is removed for all (fields →
 /// 1e152, measured in flow on RCP packings).
 ///
-/// A component of more than PocketCells::kMaxPinned cells is a large part: the caller removes its
-/// mean by itself (buildPartMeans). The cells of the others are projection-DECOUPLED by the caller
-/// (pinned φ=0, excluded from the means and from the directional gradients), which spares a
-/// reduction per void and loses only the slow creep a body force drives there.
+/// A component of more than PocketCells::kMaxPinned cells, or one that wraps around the periodic
+/// box, is a large part: the caller removes its mean by itself (buildPartMeans). The cells of the
+/// others are projection-DECOUPLED by the caller (pinned φ=0, excluded from the means and from the
+/// directional gradients), which spares a reduction per void and loses only the slow creep a body
+/// force drives there.
 ///
 /// With `ranks` of a DistributedOctree it is collective, `t` is the block of this rank, and the
 /// ghost slots of `pres` and `sdfC` hold at least the leaves across the faces of its leaves.
@@ -327,8 +328,8 @@ inline void notePocketCells(const PocketCells& pocket) {
   if (pocket.components > 1)
     std::fprintf(stderr,
                  "[peclet.amr] ghost projection: the fluid has %d separate parts; the pressure is "
-                 "solved in %d of them, and not in the others, of at most %lld cells each (%lld "
-                 "cells together)\n",
+                 "solved in %d of them, and not in the others, of at most %lld cells each and "
+                 "closed within the periodic box (%lld cells together)\n",
                  pocket.components, static_cast<int>(pocket.large.size()),
                  static_cast<long long>(PocketCells::kMaxPinned),
                  static_cast<long long>(pocket.count));

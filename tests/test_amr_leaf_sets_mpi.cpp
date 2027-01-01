@@ -151,6 +151,32 @@ Walk walk(long n, const std::vector<Index>& leaf) {
   return w;
 }
 
+/// With a limit above every set the main sets are those that wrap; if none does, the largest one.
+void checkChoice(Mesh& m, const std::vector<Index>& key, const Walk& want,
+                 const LeafRanks<kBits>& ranks) {
+  LeafSets sets(key);
+  for (Index i = 0; i < m.leaves(); ++i)
+    if (key[at(i)] >= 0)
+      m.forEachFace(i, [&](Index slot, const Cell& across, const Cell&, int) {
+        sets.join(i, slot, ranks.boxOf(m.tree.local(), across));
+      });
+  const MainSets got = sets.mainSets(ranks, m.n * m.n * m.n + 1);
+  std::vector<Index> size;
+  for (std::size_t k = 0; k < want.size.size(); ++k)
+    if (want.wraps[k])
+      size.push_back(want.size[k]);
+  if (size.empty() && !want.size.empty())
+    size.push_back(*std::max_element(want.size.begin(), want.size.end()));
+  PECLET_AMR_CHECK(got.size == size);
+  int wrong = 0;
+  for (Index i = 0; i < m.leaves(); ++i) {
+    const int w = want.set[at(ranks.cellIndex(m.tree.local(), m.corner(i)))];
+    const int k = got.part[at(i)];
+    wrong += k >= 0 ? want.size[at(w)] != got.size[at(k)] : w >= 0 && want.wraps[at(w)];
+  }
+  PECLET_AMR_CHECK_EQ(wrong, 0);
+}
+
 struct Count {
   int sets = 0, wrap = 0, several = 0;  // sets; those that wrap; cases with two or more sets
 };
@@ -196,6 +222,7 @@ Walk check(Mesh& m, const Region& region, Count& count) {
       wrong += got.part[at(i)] != want.set[at(ranks.cellIndex(tree, m.corner(i)))];
     PECLET_AMR_CHECK_EQ(wrong, 0);
   }
+  checkChoice(m, key, want, ranks);
   count.sets += static_cast<int>(want.size.size());
   count.wrap += static_cast<int>(std::count(want.wraps.begin(), want.wraps.end(), 1));
   count.several += want.size.size() > 1;

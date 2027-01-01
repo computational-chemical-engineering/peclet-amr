@@ -135,7 +135,8 @@ class LeafRanks {
 };
 
 /// The connected sets of leaves, over all ranks, and the main ones: every set of at least the asked
-/// number of leaves; if there is none, the largest set (of equal ones that with the smallest key).
+/// number of leaves and every set that wraps around the periodic domain; if there is none, the
+/// largest set (of equal ones that with the smallest key).
 struct MainSets {
   std::vector<int> part;    ///< per leaf of this rank: its main set, −1 = in none
   std::vector<Index> size;  ///< leaves of each main set; numbered by their smallest keys
@@ -225,18 +226,20 @@ class MergedSets {
     part_.assign(label_.size(), -1);
     const std::vector<std::size_t> roots = rootsByKey();
     std::size_t largest = 0;  // of equal sets the first
+    bool found = false;
     for (std::size_t k = 0; k < roots.size(); ++k) {
       out.leaves += size_[roots[k]];
       if (size_[roots[k]] > size_[roots[largest]])
         largest = k;
+      found = found || isMain(roots[k], minLeaves);
     }
     out.sets = static_cast<Index>(roots.size());
     for (std::size_t k = 0; k < roots.size(); ++k) {
       const Index size = size_[roots[k]];
-      if (size >= minLeaves || k == largest) {
+      if (found ? isMain(roots[k], minLeaves) : k == largest) {
         part_[roots[k]] = static_cast<int>(out.size.size());
         out.size.push_back(size);
-        out.wraps.push_back(!sets_.loop(static_cast<Index>(roots[k])).isZero());
+        out.wraps.push_back(wraps(roots[k]));
       } else {
         out.largestOther = std::max(out.largestOther, size);
       }
@@ -247,6 +250,10 @@ class MergedSets {
   int partOf(Index label) { return part_[static_cast<std::size_t>(sets_.find(node(label)))]; }
 
  private:
+  bool wraps(std::size_t root) const { return !sets_.loop(static_cast<Index>(root)).isZero(); }
+  bool isMain(std::size_t root, Index minLeaves) const {
+    return size_[root] >= minLeaves || wraps(root);
+  }
   static std::vector<Index> labelsOf(const std::vector<SetRecord>& records) {
     std::vector<Index> labels;
     for (const SetRecord& r : records)
@@ -302,7 +309,8 @@ class LeafSets {
     links_.push_back({tag, i, shared, shift});
   }
 
-  /// Collective. Call it once, after all joins. Main: the sets of at least `minLeaves` leaves.
+  /// Collective. Call it once, after all joins. Main: the sets of at least `minLeaves` leaves and
+  /// those that wrap around.
   template <unsigned Bits>
   MainSets mainSets(const LeafRanks<Bits>& ranks, Index minLeaves) {
     std::vector<detail::SetRecord> records;

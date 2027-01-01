@@ -853,7 +853,8 @@ class AmrFlow {
   }
 
   /// The ghost projection solves the pressure of every component of the binary graph with more than
-  /// PocketCells::kMaxPinned cells and pins the smaller ones (findPocketCells). Between closed
+  /// PocketCells::kMaxPinned cells, and of every one that wraps around the periodic box, and pins
+  /// the others (findPocketCells). Between closed
   /// domain faces setSolid throws if there are two large ones (docs/amr_domain_bc.md §4.6).
   ///
   /// Leaves the binary openness in pres_ and the pockets in gpPockets_ for buildPressureHierarchy.

@@ -250,13 +250,14 @@ chain or cloud that touches a domain face. `findPocketCells` must skip neighbors
 
 **Two or more parts.** The ghost projection solves the pressure of every component of the BINARY graph (a face joins two cells if
 both centers are fluid) with more than 64 cells (`PocketCells::kMaxPinned`, about 4 × 4 × 4 cells, a region the grid resolves), each
-with a constant of its own (`gpProject`), and pins the smaller ones (`findPocketCells`; if none is larger, all but the largest). Until
+with a constant of its own (`gpProject`), and pins the smaller ones (`findPocketCells`; if none is larger, all but the largest). A
+component that wraps around the box along the periodic axes counts as one of more than 64 cells, whatever its size. Until
 31 Dec 2026 it solved only the largest one: in a periodic box a separate channel flowed without a pressure, and between closed faces
 such a solid was refused. The refusal stands, as several large parts between closed faces have not been validated:
 
-- With a closed face, two components have more than 64 cells: AUTO and an explicit request throw, and name `set_ghost_projection(False)`.
+- With a closed face, two components have more than 64 cells or wrap around the periodic axes: AUTO and an explicit request throw, and name `set_ghost_projection(False)`.
 - Otherwise the ghost projection is used. This holds also for two real parts of the fluid of
-  which the smaller one is that small, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
+  which the smaller one is that small and closed, e.g. a sealed cavity of 4 × 4 × 4 cells: it has no pressure of its own, and a body force
   drives a slow creep in it. Take the aperture projection where such a cavity matters.
 
 The count is in cells (leaves), not volume. The components are not the parts of §4.5: a plate thinner than one cell, centered in a layer
